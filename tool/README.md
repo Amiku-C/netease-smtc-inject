@@ -25,7 +25,7 @@ cargo build --release -p ncm-smtc-tool
 
 工具本身只做「把补丁 DLL 复制进网易云目录 / 删除它，并自动重启网易云」几件事。真正的封面高清化由内嵌的 `msimg32.dll` 完成：
 
-- **DLL 劫持**：网易云 `cloudmusic.dll` 静态导入 `MSIMG32.dll`，且它不在 KnownDLLs 白名单、安装目录无自带，故放入同名 DLL 即被优先加载（BetterNCM 同款手法）；
+- **DLL 劫持**：网易云 `cloudmusic.dll` 静态导入 `MSIMG32.dll`，且它不在 KnownDLLs 白名单、安装目录无自带，故放入同名 DLL 即被优先加载（这是网易云插件常见的注入手法）；
 - **IAT Hook libcurl**：拦截 `curl_easy_setopt`，改写 SMTC 封面 URL 的 `thumbnail` 参数——去参取原图，或改成指定尺寸（如 1600×1600），让网易云自己按需下载高清大图推给系统。
 
 详见父目录 `TECHNICAL-DETAILED.md`。
