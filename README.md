@@ -69,9 +69,15 @@ cargo build --release -p ncm-smtc-tool
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 
-## 适用版本
+## 适用范围
 
-网易云音乐 PC 端 **3.1.43.205627**。补丁依赖 `cloudmusic.dll` 的导入表布局（IAT 槽 RVA），网易云大版本更新后可能失效，届时需按 [TECHNICAL-DETAILED.md](TECHNICAL-DETAILED.md) 附录重新定位偏移。
+**只用于自带 SMTC 的新版网易云音乐 Windows 客户端**，有三点需要说清楚：
+
+- **必须是有自带 SMTC 的新版本**。本工具改的是网易云自己那套 SMTC 的封面下载请求，只有 3.x（CEF 架构）这类自带 SMTC 的版本才有这段逻辑，补丁才有作用点。
+- **旧版本客户端用不了**。没有自带 SMTC 的老版本里不存在这条下载路径，装上也不会有任何效果，请不要安装。
+- **不是给其它 SMTC 插件打补丁**。本项目只改写网易云自己发出的封面请求，不修改、不兼容、也不修复任何第三方 SMTC 插件（例如 BetterNCM 的 SMTC 插件）——那些插件有自己的取图逻辑，与本工具无关。
+
+已验证版本：网易云音乐 PC 端 **3.1.43.205627**。补丁依赖 `cloudmusic.dll` 的导入表布局（IAT 槽 RVA），网易云大版本更新后可能失效，届时需按 [TECHNICAL-DETAILED.md](TECHNICAL-DETAILED.md) 附录重新定位偏移。
 
 ## 常见问题
 
