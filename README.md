@@ -28,7 +28,7 @@
 
 ## 快速开始
 
-**普通用户（推荐）**：到仓库的 [Releases](../../releases) 页面下载 `ncm-smtc-tool.exe`，双击运行即可：
+**普通用户（推荐）**：到 [Releases](https://github.com/Amiku-C/netease-smtc-inject/releases/latest) 页面下载 `ncm-smtc-tool.exe`，双击运行即可：
 
 1. 工具会自动定位网易云安装目录（也可点「浏览」手动选择）；
 2. 在「封面分辨率」下拉里选一个档位（默认「原图」，画质最完整；往下选只是让文件更小，不会超过原图尺寸）；
