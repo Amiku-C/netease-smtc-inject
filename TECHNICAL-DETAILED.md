@@ -24,7 +24,7 @@
 
 **现象**：封面在这些场景里被放大后明显模糊。
 
-**根因**：网易云 3.x 的 SMTC 不是 Chromium 自带的，而是自己实现的；模糊的原因是网易云给 SMTC 推的封面本身就是缩小过的 162px 缩略图，而非高清原图。详见下一章。
+**根因**：网易云 3.x 的 SMTC 不是 Chromium 自带的，而是自己实现的；模糊的原因是网易云给 SMTC 推的封面本身就是缩小过的缩略图（日志中为 162×162，部分场景 135×135），而非高清原图。详见下一章。
 
 ---
 
@@ -46,7 +46,7 @@
 
 `cloudmusic.dll` 的导出表只有 16 个符号（全是文件压缩/转换类），播放器核心符号被 strip 干净。但扫描所有模块的字符串特征时，发现 `winrt_utils.dll` 里有 8 处 `SystemMediaTransportControls`，且**导出了两个自封装函数**：
 
-```
+```text
 WinRTUtilsSMTCCreate  @ 0x4880
 WinRTUtilsSMTCDestroy @ 0x4910
 ```
@@ -67,7 +67,7 @@ WinRTUtilsSMTCDestroy @ 0x4910
 
 **关键日志字符串**（`SMTCWrapper` 内）：
 
-```
+```text
 [SMTCWrapper] SMTC thumbnail=
 [SMTCWrapper] Failed to set thumbnail ret=
 ```
@@ -76,7 +76,7 @@ WinRTUtilsSMTCDestroy @ 0x4910
 
 写了一个跨进程内存扫描器（`scanner/`，Rust），枚举 `cloudmusic.exe` 进程的已提交内存页，用 `ReadProcessMemory` 抓取所有 `music.126.net` URL。结论：
 
-1. **高清原图 URL（无参数）在内存里**，下载实测 **1600×1600、1970×1970、2500×2500**。
+1. **高清原图 URL（无参数）在内存里**，下载实测 **1600×1600、1970×1970、2500×2500**（后续抽查发现尺寸逐首不同，见 5.2）。
 2. 同一封面在内存里有多种尺寸变体，其中 **`?imageView=&thumbnail=162y162&type=jpg`** 对应 SMTC 专用缩略图。
 
 ### 2.5 尺寸参数规律
@@ -87,6 +87,8 @@ WinRTUtilsSMTCDestroy @ 0x4910
 |---|---|---|---|
 | `...jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0` | 10 815 | **162×162** | SMTC 缩略图（模糊根因） |
 | `...jpg`（无参数） | 1 091 318 | **2500×2500** | 高清原图 |
+
+> 字节数随封面内容变化：同一 162 档，另一首实测 6 210 字节（见 5.2）。比较尺寸时应以像素为准。
 
 > 网易云 CDN 的尺寸参数是运行时动态拼接的——`cloudmusic.dll` 里 **没有** `162y162`、`thumbnail=`、`imageView=`、`type=jpg` 这些字符串常量（全部 0 处），说明低清尺寸是前端 JS 拼好完整 URL 后经 native bridge 传给 C++ 下载的。
 
@@ -119,7 +121,7 @@ WinRTUtilsSMTCDestroy @ 0x4910
 
 这个 DLL 必须**完整转发** msimg32 的 5 个导出到 `C:\Windows\System32\msimg32.dll`，否则网易云 UI 渐变/透明混合会异常：
 
-```
+```text
 AlphaBlend / DllInitialize / GradientFill / TransparentBlt / vSetDdrawflag
 ```
 
@@ -184,8 +186,8 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
 ```
 
 **两种模式**：
-- `target == 0`（默认，原图）：去掉 `?` 后全部参数，拿到封面原始最大尺寸（实测最高 2500×2500）。
-- `target > 0`（指定边长）：把 `thumbnail=WxH` 的值替换为 `thumbnail=target x target`（如 `1600y1600`）。用于锁屏/音量条等小画幅场景——过大原图在低分辨率屏幕上缩放反而会产生锯齿/摩尔纹，选一个适中的边长显示更干净。
+- `target == 0`（默认，原图）：去掉 `?` 后全部参数，拿到封面原始尺寸（逐首不同，实测 800～3000 之间，见 5.2）。
+- `target > 0`（指定边长）：把 `thumbnail=WxH` 的值替换为 `thumbnail=target x target`（如 `1600y1600`）。用于锁屏/音量条等小画幅场景，把缩放交给 CDN，避免本地对大图缩放产生锯齿（这一点属推断，未做像素级对比）。档位不会超过原图尺寸，超过时 CDN 返回原图，见 5.2。
 
 **分辨率档位**：由 GUI 工具写入配置文件 `%LOCALAPPDATA%\ncm-smtc-config.txt`（内容为边长数字，`0` 表示原图）。档位为 `0`（原图）/ `2000` / `1600` / `1080` / `800`。DLL 启动时读取；文件不存在或解析失败时回退到 `0`（原图）。
 
@@ -221,6 +223,8 @@ cargo build --release -p hijack
 
 ### 4.2 部署
 
+以本机安装路径 `D:\CloudMusic` 为例：
+
 ```bash
 # 备份旧 DLL（如有）
 cp /d/CloudMusic/msimg32.dll /d/CloudMusic/msimg32.dll.bak
@@ -233,10 +237,17 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll /d/CloudMusic/msimg32.dll
 
 ### 4.3 验证
 
-日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写），关键行：
+日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。原图档：
 
+```text
+[curl] 已 hook curl_easy_setopt: 0x7ff8... -> 0x7ff8...
+hijack worker 已启动（curl 改 URL 方案，封面尺寸 = 原图）
+[curl] 封面 URL 改写(target=0): .../xxx.jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0 -> .../xxx.jpg
 ```
-[curl] 已 hook curl_easy_setopt: 0x... -> 0x...
+
+指定档位（如 1600）：
+
+```text
 hijack worker 已启动（curl 改 URL 方案，封面尺寸 = 1600x1600）
 [curl] 封面 URL 改写(target=1600): ...thumbnail=162y162&type=jpg... -> ...thumbnail=1600y1600&type=jpg...
 ```
@@ -245,14 +256,54 @@ hijack worker 已启动（curl 改 URL 方案，封面尺寸 = 1600x1600）
 
 ## 5. 效果
 
+### 5.1 改造前后
+
 | 指标 | 改造前 | 改造后 |
 |---|---|---|
-| SMTC 封面尺寸 | 162×162（10 815 字节） | 可选：原图（最高 2500×2500）/ 2000 / 1600 / 1080 / 800 |
-| 封面来源 | 网易云自己缩放的缩略图 | 网易云 CDN 高清原图 |
-| 附加依赖 | — | 无 |
-| 常态注入 | — | DLL 劫持，随网易云启动自动加载 |
+| 系统拿到的封面尺寸 | 135×135 / 162×162（两种缩略图参数） | 原图，或按所选档位（800 / 1080 / 1600 / 2000） |
+| 封面来源 | 带 `thumbnail` 参数向 CDN 请求，由 CDN 缩放 | 去掉参数取 CDN 原图；指定档位时仍由 CDN 缩放 |
+| 附加依赖 | — | 无（进程内改写） |
+| 生效方式 | — | DLL 劫持，随网易云启动自动加载 |
 
-封面取自网易云自身的下载请求，命中精确，无同名/翻唱匹配误差。
+### 5.2 实测数据
+
+两张封面，2026-11-30 直接请求 CDN，用 Pillow 读 JPEG 头：
+
+| 封面原图 | 请求参数 | 返回尺寸 | 字节 |
+|---|---|---|---|
+| 1080×1080 | `thumbnail=135y135&type=jpg` | 135×135 | 4 540 |
+| 1080×1080 | `thumbnail=162y162&type=jpg` | 162×162 | 6 210 |
+| 1080×1080 | `thumbnail=800y800&type=jpg` | 800×800 | 117 588 |
+| 1080×1080 | `thumbnail=1080y1080&type=jpg` | 1080×1080 | 236 564 |
+| 1080×1080 | `thumbnail=1600y1600&type=jpg` | 1080×1080 | 236 564 |
+| 1080×1080 | `thumbnail=2000y2000&type=jpg` | 1080×1080 | 236 564 |
+| 1080×1080 | 无参数 | 1080×1080 | 1 967 174 |
+| 3000×3000 | `thumbnail=800y800&type=jpg` | 800×800 | 57 819 |
+| 3000×3000 | `thumbnail=1600y1600&type=jpg` | 1600×1600 | 220 631 |
+| 3000×3000 | `thumbnail=2000y2000&type=jpg` | 2000×2000 | 323 025 |
+| 3000×3000 | 无参数 | 3000×3000 | 596 260 |
+
+样本 A：`p3.music.126.net/ByN49gGapbPrQB1Q1LRfuA==/109951168881569884.jpg`
+样本 B：`p3.music.126.net/zXBtA60nRQkUyvqYBJocRg==/109951164431882529.jpg`
+
+三点结论：
+
+1. **档位生效，但只降不升**。原图 3000 时，800 / 1600 / 2000 各自按请求返回；原图小于档位时直接返回原图（1080 请求 1600 / 2000 仍是 1080；另测一张 1400 请求 1600 仍是 1400），不会放大。
+2. **参数档会被 CDN 重新压缩**。同为 1080×1080，原图 1.9 MB，参数档 236 KB。画质差异未用 SSIM / PSNR 量化，只能确认编码不同。
+3. **尺寸稳定、字节不稳**。162 档在两首封面上测到 6 210 与 10 815 字节；原图尺寸逐首不同，实测从 800 到 3000 都有。
+
+### 5.3 验证方式
+
+1. **日志**：`%LOCALAPPDATA%\ncm-smtc-inject.log` 每次改写留一行，可确认改写覆盖 135 / 162 两种缩略图参数；
+2. **直接下载**：把改写前后的 URL 各拉一遍，读 JPEG 尺寸与字节数（即 5.2 表）；
+3. **目视对比**：Wallpaper Engine 壁纸「麻匪 音频识别 悬浮窗 Media Player」（3840×2160）下放大观看；
+4. **系统侧**：`Win + A` 快速设置里的播放卡片，确认 SMTC 正常、封面清晰。
+
+### 5.4 未验证的部分
+
+- 系统与壁纸软件可能再对封面缩放一次，最终显示尺寸取决于读取方，本文只保证网易云交出的图片；
+- 档位只在部分封面上抽样验证；原图尺寸逐首不同（实测 800～3000 之间多种），档位高于原图时一律封顶；
+- 以上结论仅对 3.1.43.205627 成立。
 
 ---
 
@@ -274,7 +325,7 @@ hijack worker 已启动（curl 改 URL 方案，封面尺寸 = 1600x1600）
 | `curl_easy_setopt` IAT 槽 | RVA `0x19f29d8` | hook 写入点 |
 | `CURLOPT_URL` | `10002` (0x2712) | 拦截的选项值 |
 | `SMTCWrapper` 设置封面方法区 | RVA `0x1b9820`（约） | 含 `SMTC thumbnail=` 日志引用 |
-| SMTC 缩略图 URL 特征 | `?imageView=&thumbnail=162y162&type=jpg` | 尺寸改写目标 |
+| SMTC 缩略图 URL 特征 | `?imageView=&thumbnail=162y162&type=jpg`（另有 `135y135`） | 尺寸改写目标 |
 | UI 缩略图 URL 特征 | `?imageView=&thumbnail=...&type=webp` | 必须放行 |
 | `winrt_utils.dll` 导出 | `WinRTUtilsSMTCCreate @0x4880` / `Destroy @0x4910` | SMTC 桥 |
 
