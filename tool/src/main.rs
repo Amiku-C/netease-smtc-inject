@@ -327,14 +327,30 @@ unsafe fn do_inject(hwnd: HWND) {
         msgbox(hwnd, "该目录下未找到 cloudmusic.exe，请确认路径是否正确", "警告");
     }
     let target = Path::new(&dir).join(DLL_NAME);
-    match std::fs::write(&target, MSIMG32_DLL) {
+
+    // 首次注入（目录里还没有补丁）可以边放歌边写；只有覆盖已被加载的旧补丁时文件会被锁（os error 32），
+    // 这种情况才需要先结束网易云，写完再让它自己重启。
+    let mut result = std::fs::write(&target, MSIMG32_DLL);
+    if let Err(e) = &result {
+        if e.raw_os_error() == Some(32) {
+            kill_cloudmusic();
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            result = write_with_retry(&target, MSIMG32_DLL);
+        }
+    }
+
+    match result {
         Ok(_) => {
             state_of(hwnd).injected = true;
             write_config(hwnd);
             restart_cloudmusic(hwnd, &dir, "注入成功！网易云已自动重启，封面已切换为所选分辨率。");
         }
         Err(e) => {
-            let hint = if dir.to_uppercase().contains("PROGRAM FILES") {
+            // 写入失败，尽量把网易云拉回来，别让用户干瞪眼
+            let _ = launch_cloudmusic(&dir);
+            let hint = if e.raw_os_error() == Some(32) {
+                "\n\n提示：文件仍被占用。请手动退出网易云（托盘图标右键退出）后重试；若仍不行，请以「管理员身份」运行本工具。"
+            } else if dir.to_uppercase().contains("PROGRAM FILES") {
                 "\n\n提示：安装目录受保护，请右键以「管理员身份」运行本工具。"
             } else {
                 ""
@@ -342,6 +358,46 @@ unsafe fn do_inject(hwnd: HWND) {
             msgbox(hwnd, &format!("注入失败：{e}{hint}"), "错误");
         }
     }
+}
+
+/// 写文件，遇到「另一个程序正在使用此文件」(os error 32) 时重试若干次。
+/// 终止进程后文件句柄的释放略有延迟，重试能覆盖这段时间。
+fn write_with_retry(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut last: Option<std::io::Error> = None;
+    for i in 0..8 {
+        match std::fs::write(path, data) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                let busy = e.raw_os_error() == Some(32);
+                last = Some(e);
+                if !busy {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(if i < 3 { 300 } else { 700 }));
+            }
+        }
+    }
+    Err(last.expect("loop always sets error"))
+}
+
+/// 删除文件，同样对占用做重试。
+fn remove_with_retry(path: &Path) -> std::io::Result<()> {
+    let mut last: Option<std::io::Error> = None;
+    for i in 0..8 {
+        match std::fs::remove_file(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                let busy = e.raw_os_error() == Some(32);
+                last = Some(e);
+                if !busy {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(if i < 3 { 300 } else { 700 }));
+            }
+        }
+    }
+    Err(last.expect("loop always sets error"))
 }
 
 unsafe fn do_uninstall(hwnd: HWND) {
@@ -359,13 +415,16 @@ unsafe fn do_uninstall(hwnd: HWND) {
     // 先退出网易云，释放被占用的补丁 DLL 文件
     kill_cloudmusic();
     std::thread::sleep(std::time::Duration::from_millis(800));
-    match std::fs::remove_file(&target) {
+    match remove_with_retry(&target) {
         Ok(_) => {
             state_of(hwnd).injected = false;
             restart_cloudmusic(hwnd, &dir, "卸载成功！网易云已自动重启，恢复原始低清封面。");
         }
         Err(e) => {
-            let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            let _ = launch_cloudmusic(&dir);
+            let hint = if e.raw_os_error() == Some(32) {
+                "\n\n提示：文件仍被占用，请手动退出网易云后重试。"
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
                 "\n\n提示：请先退出网易云音乐，或以「管理员身份」运行本工具。"
             } else {
                 ""
