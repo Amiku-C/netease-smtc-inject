@@ -1,0 +1,31 @@
+# 网易云 SMTC 高清封面注入器（傻瓜式 GUI 工具）
+
+一个一键注入/卸载小软件，解决网易云音乐系统媒体控制（SMTC）封面只有 ~162px 低清、在壁纸软件/锁屏放大后模糊的问题。
+
+## 使用
+
+1. 双击 `ncm-smtc-tool.exe`（单文件，无需安装）；
+2. 工具会**自动定位**网易云安装目录（注册表 → 运行中的进程 → 常见路径），也可点「浏览」手动选择 `cloudmusic.exe`；
+3. 在「封面分辨率」下拉里选一个档位（默认「原图」最大）；
+4. 点 **「一键注入」** → 写入补丁并自动重启网易云 → 系统封面变为所选分辨率的高清大图；
+5. 想恢复就点 **「一键卸载」**（自动还原并重启），无残留；也可点 **「重启网易云」** 单独重启。
+
+> 若网易云装在 `C:\Program Files` 等受保护目录，请右键「以管理员身份运行」。
+
+## 编译
+
+```bash
+cargo build --release -p ncm-smtc-tool
+# 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
+```
+
+编译前需先把最新的 `msimg32.dll`（来自 `hijack/`）放到 `tool/assets/msimg32.dll`，工具会通过 `include_bytes!` 内嵌它。
+
+## 原理
+
+工具本身只做「把补丁 DLL 复制进网易云目录 / 删除它，并自动重启网易云」几件事。真正的封面高清化由内嵌的 `msimg32.dll` 完成：
+
+- **DLL 劫持**：网易云 `cloudmusic.dll` 静态导入 `MSIMG32.dll`，且它不在 KnownDLLs 白名单、安装目录无自带，故放入同名 DLL 即被优先加载（BetterNCM 同款手法）；
+- **IAT Hook libcurl**：拦截 `curl_easy_setopt`，改写 SMTC 封面 URL 的 `thumbnail` 参数——去参取原图，或改成指定尺寸（如 1600×1600），让网易云自己按需下载高清大图推给系统。
+
+详见父目录 `TECHNICAL-DETAILED.md`。

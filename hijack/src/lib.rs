@@ -1,0 +1,411 @@
+//! msimg32.dll 劫持版 payload
+//!
+//! 1) 转发 msimg32 的 5 个导出到 system32 真实 DLL，保证网易云 UI 绘制正常。
+//! 2) 复用网易云自带 SMTC 会话，把 Thumbnail 换成高清封面（切歌自动更新）。
+//!
+//! 原理：网易云 cloudmusic.dll 静态导入了 MSIMG32.dll，且网易云目录没有自带它，
+//! 于是系统会优先从网易云安装目录加载本 DLL（Windows 搜索顺序：应用目录 > system32，
+//! 且 msimg32 不在 KnownDLLs 白名单）。本 DLL 一加载就在 DllMain 里启动维护线程。
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use windows::core::{HSTRING, Interface, PCSTR, w};
+use windows::Win32::Foundation::{BOOL, FARPROC, HMODULE, HWND, LPARAM};
+use windows::Win32::Graphics::Gdi::{BLENDFUNCTION, GRADIENT_FILL, HDC, TRIVERTEX};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
+use windows::Win32::System::WinRT::{
+    RoGetActivationFactory, RoInitialize, ISystemMediaTransportControlsInterop,
+    RO_INIT_MULTITHREADED,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Media::SystemMediaTransportControls;
+use windows::Storage::Streams::{
+    DataWriter, IRandomAccessStream, InMemoryRandomAccessStream, RandomAccessStreamReference,
+};
+
+// ============================== msimg32 导出转发 ==============================
+
+/// 从 system32 完整路径加载真实 msimg32.dll（避免递归加载自己）。
+fn real_msimg32() -> HMODULE {
+    static H: OnceLock<usize> = OnceLock::new();
+    let h = *H.get_or_init(|| unsafe {
+        LoadLibraryW(w!("C:\\Windows\\System32\\msimg32.dll"))
+            .map(|m| m.0 as usize)
+            .unwrap_or(0)
+    });
+    HMODULE(h as *mut c_void)
+}
+
+unsafe fn real_proc(name: &[u8]) -> FARPROC {
+    let mut buf = name.to_vec();
+    buf.push(0);
+    GetProcAddress(real_msimg32(), PCSTR(buf.as_ptr()))
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn AlphaBlend(
+    hdcdest: HDC,
+    xorigindest: i32,
+    yorigindest: i32,
+    wdest: i32,
+    hdest: i32,
+    hdcsrc: HDC,
+    xoriginsrc: i32,
+    yoriginsrc: i32,
+    wsrc: i32,
+    hsrc: i32,
+    ftn: BLENDFUNCTION,
+) -> BOOL {
+    type F = unsafe extern "system" fn(
+        HDC, i32, i32, i32, i32, HDC, i32, i32, i32, i32, BLENDFUNCTION,
+    ) -> BOOL;
+    let Some(raw) = real_proc(b"AlphaBlend") else {
+        return BOOL(0);
+    };
+    let f: F = std::mem::transmute(raw);
+    f(
+        hdcdest, xorigindest, yorigindest, wdest, hdest, hdcsrc, xoriginsrc, yoriginsrc, wsrc,
+        hsrc, ftn,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn GradientFill(
+    hdc: HDC,
+    pvertex: *const TRIVERTEX,
+    nvertex: u32,
+    pmesh: *const c_void,
+    nmesh: u32,
+    ulmode: GRADIENT_FILL,
+) -> BOOL {
+    type F = unsafe extern "system" fn(
+        HDC, *const TRIVERTEX, u32, *const c_void, u32, GRADIENT_FILL,
+    ) -> BOOL;
+    let Some(raw) = real_proc(b"GradientFill") else {
+        return BOOL(0);
+    };
+    let f: F = std::mem::transmute(raw);
+    f(hdc, pvertex, nvertex, pmesh, nmesh, ulmode)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn TransparentBlt(
+    hdcdest: HDC,
+    xorigindest: i32,
+    yorigindest: i32,
+    wdest: i32,
+    hdest: i32,
+    hdcsrc: HDC,
+    xoriginsrc: i32,
+    yoriginsrc: i32,
+    wsrc: i32,
+    hsrc: i32,
+    crtransparent: u32,
+) -> BOOL {
+    type F = unsafe extern "system" fn(HDC, i32, i32, i32, i32, HDC, i32, i32, i32, i32, u32) -> BOOL;
+    let Some(raw) = real_proc(b"TransparentBlt") else {
+        return BOOL(0);
+    };
+    let f: F = std::mem::transmute(raw);
+    f(
+        hdcdest, xorigindest, yorigindest, wdest, hdest, hdcsrc, xoriginsrc, yoriginsrc, wsrc,
+        hsrc, crtransparent,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllInitialize(_pv: *mut c_void) -> BOOL {
+    BOOL(1)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn vSetDdrawflag(dwflags: u32, dwflagmask: u32) -> u32 {
+    type F = unsafe extern "system" fn(u32, u32) -> u32;
+    let Some(raw) = real_proc(b"vSetDdrawflag") else {
+        return 0;
+    };
+    let f: F = std::mem::transmute(raw);
+    f(dwflags, dwflagmask)
+}
+
+// ======================= curl URL hook（方案1：改写封面为高清）=======================
+
+/// libcurl CURLOPT_URL 选项值
+const CURLOPT_URL: i32 = 10002;
+/// cloudmusic.dll 导入表中 curl_easy_setopt 的 IAT 槽 RVA（相对 ImageBase）
+const CURL_IAT_SLOT_RVA: usize = 0x19f29d8;
+/// 原 curl_easy_setopt 函数地址
+static REAL_CURL_SETOPT: OnceLock<usize> = OnceLock::new();
+/// 目标封面边长：0 = 原图（去参取最大），其他 = 指定边长（如 1600 = 1600×1600）
+static COVER_SIZE: OnceLock<u32> = OnceLock::new();
+
+/// 读 C 字符串（最长 4096 字节，防越界）
+fn read_cstr(p: *const u8) -> String {
+    let mut s = String::new();
+    unsafe {
+        let mut q = p;
+        for _ in 0..4096 {
+            let c = *q;
+            if c == 0 {
+                break;
+            }
+            s.push(c as char);
+            q = q.add(1);
+        }
+    }
+    s
+}
+
+/// 改写 SMTC 封面 URL 的尺寸。
+/// - target == 0：去掉 `?` 后参数，取最大原图（2500×2500 左右）；
+/// - target > 0：把 `thumbnail=WxH` 的值替换为 `thumbnail=target x target`（如 1600×1600）。
+///
+/// 只改写 SMTC 的 jpg 封面（type=jpg），UI 的 webp 封面原样放行。
+/// 原因：网易云前端 UI 用 webp 缩略图，SMTC 用 jpg 缩略图（thumbnail=162y162&type=jpg）。
+/// 若把 UI 的 webp 请求也改掉，会破坏前端封面渲染、导致网易云异常退出。
+fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
+    if !url.contains("music.126.net") {
+        return None;
+    }
+    let qpos = url.find('?')?;
+    let base = &url[..qpos];
+    let query = &url[qpos + 1..];
+    // 关键过滤：只有 jpg（SMTC）封面才改写；webp（UI）封面放行
+    if !query.contains("type=jpg") {
+        return None;
+    }
+    if target == 0 {
+        // 原图模式：去掉所有参数
+        if query.contains("thumbnail") || query.contains("param") {
+            return Some(base.to_string());
+        }
+        return None;
+    }
+    // 指定尺寸模式：只替换 thumbnail 参数的值，保留其余参数
+    if !query.contains("thumbnail=") {
+        return None;
+    }
+    let mut out = String::with_capacity(url.len());
+    for part in query.split('&') {
+        if part.starts_with("thumbnail=") {
+            out.push_str(&format!("thumbnail={target}y{target}"));
+        } else {
+            out.push_str(part);
+        }
+        out.push('&');
+    }
+    out.pop(); // 去掉末尾多余的 &
+    Some(format!("{base}?{out}"))
+}
+
+/// curl_easy_setopt 的 IAT hook。签名对齐 C 变参：curl, option, value（x64 下 value 在 r8）。
+unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usize) -> i32 {
+    type F = unsafe extern "C" fn(*mut c_void, i32, usize) -> i32;
+    let real_addr = REAL_CURL_SETOPT.get().copied().unwrap_or(0);
+    if real_addr == 0 {
+        return 0;
+    }
+    let real: F = std::mem::transmute::<usize, F>(real_addr);
+    if option == CURLOPT_URL && value != 0 {
+        let url = read_cstr(value as *const u8);
+        let target = COVER_SIZE.get().copied().unwrap_or(0);
+        if let Some(rewritten) = rewrite_cover_url(&url, target) {
+            log(&format!(
+                "[curl] 封面 URL 改写(target={target}): {} -> {}",
+                url, rewritten
+            ));
+            if let Ok(c) = std::ffi::CString::new(rewritten) {
+                return real(curl, option, c.as_ptr() as usize);
+            }
+        }
+    }
+    real(curl, option, value)
+}
+
+/// 修改 cloudmusic.dll 的 curl_easy_setopt IAT 槽，重定向到 curl_setopt_hook。
+fn install_curl_hook() {
+    unsafe {
+        // 等 cloudmusic.dll 加载（它依赖 msimg32，先加载本 DLL，稍后 cloudmusic.dll 才就位）
+        let cm = loop {
+            if let Ok(h) = GetModuleHandleW(w!("cloudmusic.dll")) {
+                break h.0 as usize;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        };
+        let iat_slot = (cm + CURL_IAT_SLOT_RVA) as *mut usize;
+        let real = *iat_slot;
+        if real == 0 {
+            log("[curl] IAT 槽为空，跳过 hook");
+            return;
+        }
+        let _ = REAL_CURL_SETOPT.set(real);
+        let hook_addr = curl_setopt_hook as *const () as usize;
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        let _ = VirtualProtect(iat_slot as *const c_void, 8, PAGE_READWRITE, &mut old);
+        *iat_slot = hook_addr;
+        let _ = VirtualProtect(iat_slot as *const c_void, 8, old, &mut old);
+        log(&format!(
+            "[curl] 已 hook curl_easy_setopt: 0x{real:x} -> 0x{hook_addr:x}"
+        ));
+    }
+}
+
+// ============================== SMTC 高清封面维护 ==============================
+
+#[no_mangle]
+extern "system" fn DllMain(_inst: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == 1 {
+        std::thread::spawn(worker);
+    }
+    1
+}
+
+fn worker() {
+    // DLL 劫持发生在网易云启动早期，等它初始化完（CEF 加载、SMTC 窗口创建）。
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    unsafe {
+        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+    }
+    let target = read_config();
+    let _ = COVER_SIZE.set(target);
+    install_curl_hook();
+    let mode = if target == 0 {
+        "原图".to_string()
+    } else {
+        format!("{target}x{target}")
+    };
+    log(&format!(
+        "hijack worker 已启动（curl 改 URL 方案，封面尺寸 = {mode}）"
+    ));
+    loop {
+        match acquire_smtc() {
+            Some(smtc) => {
+                log("已复用网易云 SMTC 会话，开始兜底维护高清封面");
+                maintain_cover(&smtc);
+                log("SMTC 会话失效，重新等待网易云重建...");
+            }
+            None => {}
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
+fn log(msg: &str) {
+    use std::io::Write;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!("[{}] {}\n", now, msg);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path())
+    {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn log_path() -> String {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:".to_string());
+    format!("{}\\ncm-smtc-inject.log", base)
+}
+
+fn config_path() -> String {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:".to_string());
+    format!("{}\\ncm-smtc-config.txt", base)
+}
+
+/// 读取目标封面边长：0 = 原图，其他 = 指定边长（如 1600 = 1600×1600）。
+/// 配置文件不存在或解析失败时回退到 0（原图）。
+fn read_config() -> u32 {
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+fn cover_path() -> String {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:".to_string());
+    format!("{}\\ncm-smtc-cover.jpg", base)
+}
+
+/// 枚举顶层窗口，找类名以 "MediaPlayer SMTC window" 开头的窗口（网易云 SMTC 专用窗口）。
+fn find_smtc_window() -> Option<HWND> {
+    unsafe {
+        let mut result: Option<HWND> = None;
+        let lparam = LPARAM(&mut result as *mut Option<HWND> as isize);
+        let _ = EnumWindows(Some(find_smtc_cb), lparam);
+        result
+    }
+}
+
+unsafe extern "system" fn find_smtc_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let result = &mut *(lparam.0 as *mut Option<HWND>);
+    let cur = std::process::id();
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == cur {
+        let mut cls = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut cls);
+        let cls = String::from_utf16_lossy(&cls[..n as usize]);
+        if cls.starts_with("MediaPlayer SMTC window") {
+            *result = Some(hwnd);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
+}
+
+/// 复用网易云正在使用的 SMTC 会话（通过 MediaPlayer SMTC window 取控制器）。
+fn acquire_smtc() -> Option<SystemMediaTransportControls> {
+    let hwnd = find_smtc_window()?;
+    unsafe {
+        let interop: ISystemMediaTransportControlsInterop = RoGetActivationFactory(&HSTRING::from(
+            "Windows.Media.SystemMediaTransportControls",
+        ))
+        .ok()?;
+        interop.GetForWindow(hwnd).ok()
+    }
+}
+
+/// 把 JPEG 字节写入 SMTC 会话的 Thumbnail 并提交。
+fn set_cover(smtc: &SystemMediaTransportControls, jpeg: &[u8]) -> windows::core::Result<()> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let output = stream.GetOutputStreamAt(0)?;
+    let writer = DataWriter::CreateDataWriter(&output)?;
+    writer.WriteBytes(jpeg)?;
+    writer.StoreAsync()?.get()?;
+    let _ = writer.DetachStream();
+
+    let ras: IRandomAccessStream = stream.cast()?;
+    let reference = RandomAccessStreamReference::CreateFromStream(&ras)?;
+
+    let updater = smtc.DisplayUpdater()?;
+    updater.SetThumbnail(&reference)?;
+    updater.Update()?;
+    Ok(())
+}
+
+/// 持续监视封面文件，一旦更新（切歌后 bridge 写入高清封面）就替换 SMTC Thumbnail。
+fn maintain_cover(smtc: &SystemMediaTransportControls) {
+    let mut last_mtime: Option<std::time::SystemTime> = None;
+    loop {
+        if let Ok(meta) = std::fs::metadata(cover_path()) {
+            if let Ok(mtime) = meta.modified() {
+                if last_mtime != Some(mtime) {
+                    last_mtime = Some(mtime);
+                    if let Ok(bytes) = std::fs::read(cover_path()) {
+                        match set_cover(smtc, &bytes) {
+                            Ok(()) => log(&format!("已替换 SMTC 封面（{} 字节）", bytes.len())),
+                            Err(e) => log(&format!("替换封面失败：{e}")),
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}

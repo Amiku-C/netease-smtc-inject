@@ -1,0 +1,3 @@
+[workspace]
+members = ["injector", "payload", "hijack", "scanner", "tool"]
+resolver = "2"
