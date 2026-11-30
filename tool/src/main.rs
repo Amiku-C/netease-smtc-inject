@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH,
+    GetStockObject, SetBkMode, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HDC, TRANSPARENT, WHITE_BRUSH,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -57,6 +57,9 @@ const IDC_HINT: i32 = 1007;
 const IDC_RESTART: i32 = 1008;
 const IDC_SIZE_LABEL: i32 = 1009;
 const IDC_SIZE_COMBO: i32 = 1010;
+
+/// WM_CTLCOLORSTATIC：静态控件询问画刷时的消息（winuser.h 定义，0x0138）
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
 
 struct AppState {
     dir: String,
@@ -164,6 +167,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             PostQuitMessage(0);
             LRESULT(0)
         }
+        // 静态文字控件默认用灰色画背景，贴在白色窗口上会留下灰块；
+        // 改成透明背景 + 白色画刷，跟随窗口底色。
+        WM_CTLCOLORSTATIC => {
+            let hdc = HDC(wparam.0 as *mut c_void);
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            LRESULT(GetStockObject(WHITE_BRUSH).0 as isize)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -237,7 +247,7 @@ unsafe fn create_controls(hwnd: HWND) {
     // 说明文本
     make_ctrl(
         hwnd, instance, "STATIC",
-        "1. 点「一键注入」，写入补丁并自动重启网易云\n2. 可先选封面分辨率（默认原图最大）\n3. 点「一键卸载」自动还原，也可单独「重启网易云」",
+        "1. 先选封面分辨率（默认「原图」最完整）\n2. 点「一键注入」，写入补丁并自动重启网易云\n3. 点「一键卸载」自动还原，也可单独「重启网易云」",
         child, 20, 228, 460, 90, IDC_HINT,
     );
 }
