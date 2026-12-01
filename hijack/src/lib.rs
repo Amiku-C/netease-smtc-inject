@@ -140,6 +140,8 @@ const CURL_IAT_SLOT_RVA: usize = 0x19f29d8;
 static REAL_CURL_SETOPT: OnceLock<usize> = OnceLock::new();
 /// 目标封面边长：0 = 原图（去参取最大），其他 = 指定边长（如 1600 = 1600×1600）
 static COVER_SIZE: OnceLock<u32> = OnceLock::new();
+/// 构建标记。写进日志，用来确认当前跑的是哪一版 DLL（排查"改了没生效"时很有用）。
+const BUILD_TAG: &str = "v1.0.3-smtconly";
 
 /// 读 C 字符串（最长 4096 字节，防越界）
 fn read_cstr(p: *const u8) -> String {
@@ -229,6 +231,38 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
     Some(format!("{base}?{out}"))
 }
 
+/// 是否是"界面自用的中等尺寸封面"——用于诊断日志，判断放行是否按预期发生。
+///
+/// 条件：网易云 CDN + jpg + 缩略图长边在 300~1024 之间（512/720 就落在这里）。
+fn looks_like_interface_cover(url: &str) -> bool {
+    if !url.contains("music.126.net") {
+        return false;
+    }
+    let Some(qpos) = url.find('?') else {
+        return false;
+    };
+    let query = &url[qpos + 1..];
+    if !query.contains("type=jpg") {
+        return false;
+    }
+    matches!(parse_thumbnail_edge(query), Some(e) if (300..=1024).contains(&e))
+}
+
+/// 同一条 URL 只记一次，避免刷屏。
+fn log_pass_once(url: &str) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut g) = set.lock() else { return };
+    if g.len() >= 64 {
+        return;
+    }
+    if g.insert(url.to_string()) {
+        log(&format!("[curl] 界面封面放行（未改写）: {url}"));
+    }
+}
+
 /// curl_easy_setopt 的 IAT hook。签名对齐 C 变参：curl, option, value（x64 下 value 在 r8）。
 unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usize) -> i32 {
     type F = unsafe extern "C" fn(*mut c_void, i32, usize) -> i32;
@@ -248,6 +282,9 @@ unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usi
             if let Ok(c) = std::ffi::CString::new(rewritten) {
                 return real(curl, option, c.as_ptr() as usize);
             }
+        } else if looks_like_interface_cover(&url) {
+            // 界面自己用的中等尺寸封面：本次明确放行，记一行便于核对
+            log_pass_once(&url);
         }
     }
     real(curl, option, value)
@@ -308,7 +345,7 @@ fn worker() {
         format!("{target}x{target}")
     };
     log(&format!(
-        "hijack worker 已启动（curl 改 URL 方案，封面尺寸 = {mode}）"
+        "hijack worker 已启动（构建 {BUILD_TAG}，curl 改 URL 方案，封面尺寸 = {mode}）"
     ));
     loop {
         match acquire_smtc() {

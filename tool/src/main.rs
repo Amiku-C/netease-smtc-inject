@@ -66,10 +66,13 @@ struct AppState {
     injected: bool,
 }
 
+/// 程序版本。同时写进窗口标题，方便确认用户手上跑的是哪一版。
+const APP_VERSION: &str = "1.0.3";
+
 fn main() {
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
     let class_name = HSTRING::from("NcmSmtcToolWnd");
-    let title = HSTRING::from("网易云 SMTC 高清封面注入器");
+    let title = HSTRING::from(format!("网易云 SMTC 高清封面注入器 v{APP_VERSION}"));
 
     // 注册窗口类
     let wc = WNDCLASSW {
@@ -305,9 +308,13 @@ unsafe fn set_default_font(hwnd: HWND) {
 unsafe fn refresh_ui(hwnd: HWND) {
     let state = state_of(hwnd);
     let status = if state.injected {
-        "状态：已注入（高清封面生效）"
+        if is_current_build(&state.dir) {
+            format!("状态：已注入（v{APP_VERSION}，封面已生效）")
+        } else {
+            "状态：已注入（旧版本补丁，请点「一键注入」覆盖更新）".to_string()
+        }
     } else {
-        "状态：未注入（网易云原始低清封面）"
+        "状态：未注入（网易云原始低清封面）".to_string()
     };
     if let Ok(h) = GetDlgItem(hwnd, IDC_STATUS) {
         let _ = SetWindowTextW(h, &HSTRING::from(status));
@@ -341,6 +348,14 @@ unsafe fn do_inject(hwnd: HWND) {
 
     match result {
         Ok(_) => {
+            // 写完后核对：落盘的必须与本版内嵌补丁一致。杀软拦截/替换会在这里暴露出来。
+            if !is_current_build(&dir) {
+                msgbox(
+                    hwnd,
+                    "补丁已写入，但内容校验不一致：文件可能被杀软隔离或替换。\n\n请检查杀软的隔离区，把该目录加入信任后重试。",
+                    "警告",
+                );
+            }
             state_of(hwnd).injected = true;
             write_config(hwnd);
             restart_cloudmusic(hwnd, &dir, "注入成功！网易云已自动重启，封面已切换为所选分辨率。");
@@ -621,6 +636,20 @@ fn is_valid_cloudmusic_dir(dir: &str) -> bool {
 
 fn is_injected(dir: &str) -> bool {
     !dir.trim().is_empty() && Path::new(dir).join(DLL_NAME).exists()
+}
+
+/// 目录里的补丁是否就是本程序内嵌的这一版。
+///
+/// 存在的意义：用户拿旧版工具重新点「一键注入」时，会把旧 DLL 覆盖回去，
+/// 界面却仍然显示"已注入"，看起来像是修复没生效。这里逐字节比对，能直接指出来。
+fn is_current_build(dir: &str) -> bool {
+    if dir.trim().is_empty() {
+        return false;
+    }
+    match std::fs::read(Path::new(dir).join(DLL_NAME)) {
+        Ok(bytes) => bytes == MSIMG32_DLL,
+        Err(_) => false,
+    }
 }
 
 fn locate_from_registry() -> Option<String> {

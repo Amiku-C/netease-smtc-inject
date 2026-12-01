@@ -261,20 +261,27 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll /d/CloudMusic/msimg32.dll
 
 ### 4.3 验证
 
-日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。原图档：
+日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.3-smtconly`），用来确认进程里跑的到底是哪一版补丁：
 
 ```text
 [curl] 已 hook curl_easy_setopt: 0x7ff8... -> 0x7ff8...
-hijack worker 已启动（curl 改 URL 方案，封面尺寸 = 原图）
+hijack worker 已启动（构建 v1.0.3-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
 [curl] 封面 URL 改写(target=0): .../xxx.jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0 -> .../xxx.jpg
+[curl] 界面封面放行（未改写）: .../xxx.jpg?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512
 ```
+
+原图档：SMTC 的 162 被改成无参请求；界面那几条 512 只留"放行"记录，URL 不变。
 
 指定档位（如 1600）：
 
 ```text
-hijack worker 已启动（curl 改 URL 方案，封面尺寸 = 1600x1600）
+hijack worker 已启动（构建 v1.0.3-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
 [curl] 封面 URL 改写(target=1600): ...thumbnail=162y162&type=jpg... -> ...thumbnail=1600y1600&type=jpg...
 ```
+
+> 构建标记的意义：如果日志里没有这一行、或者标记对不上，说明进程加载的是旧补丁（常见于用旧版工具重新点了一次「一键注入」）。这种情况下面再截图对比是没有意义的，先换新版工具重注入。
+
+图形工具同样做了版本校验：标题栏带版本号；目录里的补丁与本版内嵌的不一致时，状态显示"已注入（旧版本补丁，请点「一键注入」覆盖更新）"。
 
 ---
 
@@ -334,7 +341,7 @@ hijack worker 已启动（curl 改 URL 方案，封面尺寸 = 1600x1600）
 ## 6. 局限与后续方向
 
 1. **版本锁定**：IAT 槽 RVA（`0x19f29d8`）依赖 `cloudmusic.dll` 的导入表布局，网易云大版本更新后可能失效，需重新定位。
-2. **更精确的拦截点**：当前实现拦截所有 `type=jpg` 的 `music.126.net` 封面 URL；如需更精准，可进一步 hook `SMTCWrapper` 设置封面的具体调用点（位于 `0x1b9820` 附近）。
+2. **更精确的拦截点**：当前实现只拦截 `music.126.net` 上 `type=jpg`、缩略图长边 ≤ 256 且不带 `enlarge=1` 的封面请求（即 SMTC 那一路）；如需彻底摆脱 URL 特征判断，可进一步 hook `SMTCWrapper` 设置封面的具体调用点（位于 `0x1b9820` 附近）。
 3. **兜底逻辑**：SMTC 会话复用 + 文件监视（`maintain_cover`）仍在代码中，作为 hook 失效时的降级路径。
 
 ---
