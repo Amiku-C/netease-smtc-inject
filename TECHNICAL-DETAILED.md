@@ -207,7 +207,7 @@ v1.0.1 只判断了 `type=jpg`，把界面的 512 / 720 也一并换成了原图
 [curl] 封面 URL 改写(target=0): ...?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512 -> .../xxx.jpg
 ```
 
-现在只改 ≤256 的小图，界面请求原样放行。v1.0.2 起生效。
+现在只改 ≤256 的小图，界面请求原样放行。v1.0.4 起生效。
 
 **两种模式**：
 - `target == 0`（默认，原图）：去掉 `?` 后全部参数，拿到封面原始尺寸（逐首不同，实测 800～3000 之间，见 5.2）。
@@ -261,11 +261,11 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll /d/CloudMusic/msimg32.dll
 
 ### 4.3 验证
 
-日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.3-smtconly`），用来确认进程里跑的到底是哪一版补丁：
+日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.4-smtconly`），用来确认进程里跑的到底是哪一版补丁：
 
 ```text
 [curl] 已 hook curl_easy_setopt: 0x7ff8... -> 0x7ff8...
-hijack worker 已启动（构建 v1.0.3-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
+hijack worker 已启动（构建 v1.0.4-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
 [curl] 封面 URL 改写(target=0): .../xxx.jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0 -> .../xxx.jpg
 [curl] 界面封面放行（未改写）: .../xxx.jpg?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512
 ```
@@ -275,7 +275,7 @@ hijack worker 已启动（构建 v1.0.3-smtconly，curl 改 URL 方案，封面�
 指定档位（如 1600）：
 
 ```text
-hijack worker 已启动（构建 v1.0.3-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
+hijack worker 已启动（构建 v1.0.4-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
 [curl] 封面 URL 改写(target=1600): ...thumbnail=162y162&type=jpg... -> ...thumbnail=1600y1600&type=jpg...
 ```
 
