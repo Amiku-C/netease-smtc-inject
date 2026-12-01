@@ -141,7 +141,7 @@ static REAL_CURL_SETOPT: OnceLock<usize> = OnceLock::new();
 /// 目标封面边长：0 = 原图（去参取最大），其他 = 指定边长（如 1600 = 1600×1600）
 static COVER_SIZE: OnceLock<u32> = OnceLock::new();
 /// 构建标记。写进日志，用来确认当前跑的是哪一版 DLL（排查"改了没生效"时很有用）。
-const BUILD_TAG: &str = "v1.0.3-smtconly";
+const BUILD_TAG: &str = "v1.0.4-smtconly";
 
 /// 读 C 字符串（最长 4096 字节，防越界）
 fn read_cstr(p: *const u8) -> String {
@@ -347,6 +347,17 @@ fn worker() {
     log(&format!(
         "hijack worker 已启动（构建 {BUILD_TAG}，curl 改 URL 方案，封面尺寸 = {mode}）"
     ));
+
+    // 兜底路径只在"有新鲜封面文件"时启用。
+    // 这个文件由早期的采集端写入，正常使用中并不存在；如果盲目启用，
+    // 会把上一次运行留下的旧封面盖到当前歌曲上（锁屏显示上一首的图）。
+    if !fallback_cover_is_fresh() {
+        log("未发现近期生成的兜底封面，跳过 SMTC 会话兜底（只依赖 URL 改写）");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
+
     loop {
         match acquire_smtc() {
             Some(smtc) => {
@@ -393,6 +404,22 @@ fn read_config() -> u32 {
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0)
+}
+
+/// 兜底封面文件是否是"刚生成的"（5 分钟内）。
+///
+/// 只有刚生成的才敢拿来覆盖 SMTC：旧文件对应的是上一首歌，盖上去就是错的封面。
+fn fallback_cover_is_fresh() -> bool {
+    let Ok(meta) = std::fs::metadata(cover_path()) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(mtime) {
+        Ok(age) => age.as_secs() < 300,
+        Err(_) => true, // mtime 在未来，说明刚写入
+    }
 }
 
 fn cover_path() -> String {

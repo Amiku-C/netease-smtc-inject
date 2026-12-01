@@ -67,7 +67,7 @@ struct AppState {
 }
 
 /// 程序版本。同时写进窗口标题，方便确认用户手上跑的是哪一版。
-const APP_VERSION: &str = "1.0.3";
+const APP_VERSION: &str = "1.0.4";
 
 fn main() {
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };

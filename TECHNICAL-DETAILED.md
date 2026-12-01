@@ -342,7 +342,7 @@ hijack worker 已启动（构建 v1.0.3-smtconly，curl 改 URL 方案，封面�
 
 1. **版本锁定**：IAT 槽 RVA（`0x19f29d8`）依赖 `cloudmusic.dll` 的导入表布局，网易云大版本更新后可能失效，需重新定位。
 2. **更精确的拦截点**：当前实现只拦截 `music.126.net` 上 `type=jpg`、缩略图长边 ≤ 256 且不带 `enlarge=1` 的封面请求（即 SMTC 那一路）；如需彻底摆脱 URL 特征判断，可进一步 hook `SMTCWrapper` 设置封面的具体调用点（位于 `0x1b9820` 附近）。
-3. **兜底逻辑**：SMTC 会话复用 + 文件监视（`maintain_cover`）仍在代码中，作为 hook 失效时的降级路径。
+3. **兜底逻辑**：SMTC 会话复用 + 文件监视（`maintain_cover`）仍在代码中，作为 hook 失效时的降级路径，但只在 `%LOCALAPPDATA%\ncm-smtc-cover.jpg` 是 5 分钟内新写入时才启用。早期版本无条件启用，会用上一次留下的旧封面覆盖当前歌曲（表现为锁屏显示上一首的图），v1.0.4 起改为按新鲜度判断，日常使用中该路径实际上是关闭的。
 
 ---
 
