@@ -29,6 +29,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -38,8 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BS_PUSHBUTTON, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBS_DROPDOWNLIST, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA,
-    HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-    MESSAGEBOX_STYLE, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_COMMAND, WM_CREATE,
+    HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, IDOK,
+    MESSAGEBOX_STYLE, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL, WM_COMMAND,
+    WM_CREATE,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SETFONT, WNDCLASSW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
     WS_VISIBLE,
@@ -47,6 +49,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const MSIMG32_DLL: &[u8] = include_bytes!("../assets/msimg32.dll");
 const DLL_NAME: &str = "msimg32.dll";
+
+/// 首次运行弹一次的免责声明。措辞尽量平实，不吓人也不含糊。
+const TERMS_TEXT: &str = "本工具通过往网易云音乐安装目录放入一个同名 DLL（msimg32.dll）来改写它的封面请求。\
+这属于 DLL 劫持，可能被杀毒软件误报或拦截。\n\n\
+· 只在安装目录新增这一个文件，「一键卸载」即完全还原；不修改、不上传网易云的任何原始文件与数据。\n\
+· 代码开源：github.com/Amiku-C/netease-smtc-inject ，可自行编译核对。\n\
+· 风险自负：包括但不限于杀软误报、网易云无法启动、账号异常等。\n\n\
+点「确定」表示已阅读并同意，点「取消」退出。";
+
+/// 点「项目主页」打开的地址（源码、文档、新版都在这里）
+const REPO_URL: &str = "https://github.com/Amiku-C/netease-smtc-inject";
 
 /// 本程序内嵌图标在资源节里的组图标 ID（scripts/embed_resources.py 写入）
 const ICON_RESOURCE_ID: usize = 1;
@@ -69,6 +82,7 @@ const IDC_HINT: i32 = 1007;
 const IDC_RESTART: i32 = 1008;
 const IDC_SIZE_LABEL: i32 = 1009;
 const IDC_SIZE_COMBO: i32 = 1010;
+const IDC_REPO: i32 = 1011;
 
 /// 程序版本。窗口标题、exe 文件属性、安装目录里的补丁构建标记三者保持一致，
 /// 方便确认用户手上跑的是哪一版。
@@ -97,12 +111,13 @@ const CONTROLS: &[CtrlDef] = &[
     CtrlDef { id: IDC_RESTART, class: "BUTTON", text: "重启网易云", style: BS_PUSHBUTTON as u32, rect: (340, 140, 140, 40) },
     CtrlDef { id: IDC_SIZE_LABEL, class: "STATIC", text: "封面分辨率：", style: 0, rect: (20, 190, 120, 22) },
     CtrlDef { id: IDC_SIZE_COMBO, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST as u32, rect: (140, 188, 200, 200) },
+    CtrlDef { id: IDC_REPO, class: "BUTTON", text: "项目主页", style: BS_PUSHBUTTON as u32, rect: (380, 292, 100, 26) },
     CtrlDef {
         id: IDC_HINT,
         class: "STATIC",
         text: "1. 先选封面分辨率（默认「原图」最完整）\n2. 点「一键注入」，写入补丁并自动重启网易云\n3. 点「一键卸载」自动还原，也可单独「重启网易云」",
         style: 0,
-        rect: (20, 228, 460, 90),
+        rect: (20, 228, 340, 66),
     },
 ];
 
@@ -132,6 +147,21 @@ fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         set_scale(GetDpiForSystem() as f32 / 96.0);
+    }
+
+    if !terms_accepted() {
+        let choice = unsafe {
+            MessageBoxW(
+                HWND::default(),
+                &HSTRING::from(TERMS_TEXT),
+                &HSTRING::from("免责声明"),
+                MB_OKCANCEL | MB_ICONWARNING,
+            )
+        };
+        if choice != IDOK {
+            return;
+        }
+        mark_terms_accepted();
     }
 
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
@@ -229,6 +259,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     refresh_ui(hwnd);
                 }
                 IDC_RESTART => do_restart(hwnd),
+                IDC_REPO => open_repo(),
                 IDC_SIZE_COMBO if u32::from(code) == CBN_SELCHANGE => write_config(hwnd),
                 _ => {}
             }
@@ -591,6 +622,20 @@ fn launch_cloudmusic(dir: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 用系统默认浏览器打开项目主页（ShellExecuteW 不阻塞界面）。
+fn open_repo() {
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            &HSTRING::from(REPO_URL),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 unsafe fn browse(hwnd: HWND) {
     if let Some(full) = browse_cloudmusic_exe(hwnd) {
         if let Some(parent) = Path::new(&full).parent() {
@@ -605,6 +650,20 @@ const SIZE_OPTIONS: [u32; 5] = [0, 2000, 1600, 1080, 800];
 fn config_path() -> String {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:".to_string());
     format!("{}\\ncm-smtc-config.txt", base)
+}
+
+/// 免责声明的确认标记放在单独的文本文档里，删掉它下次启动会重新询问。
+fn terms_path() -> String {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:".to_string());
+    format!("{base}\\ncm-smtc-terms.txt")
+}
+
+fn terms_accepted() -> bool {
+    Path::new(&terms_path()).exists()
+}
+
+fn mark_terms_accepted() {
+    let _ = std::fs::write(terms_path(), format!("accepted v{APP_VERSION}"));
 }
 
 /// 读取已保存的封面边长（补丁启动时读的是同一个文件）。
