@@ -88,7 +88,7 @@ const IDC_REPO: i32 = 1011;
 
 /// 程序版本。窗口标题、exe 文件属性、安装目录里的补丁构建标记三者保持一致，
 /// 方便确认用户手上跑的是哪一版。
-const APP_VERSION: &str = "1.0.6";
+const APP_VERSION: &str = "1.0.9";
 
 /// 窗口类名。兼作单实例检测的依据（按类名找已有窗口）。
 const WINDOW_CLASS: &str = "NcmSmtcToolWnd";
@@ -120,7 +120,7 @@ const CONTROLS: &[CtrlDef] = &[
     CtrlDef {
         id: IDC_HINT,
         class: "STATIC",
-        text: "1. 先选封面分辨率（默认「原图」最完整）\n2. 点「一键注入」，写入补丁并自动重启网易云\n3. 点「一键卸载」自动还原，也可单独「重启网易云」",
+        text: "1. 先选封面分辨率（默认 1080×1080，够清晰也更跟手）\n2. 点「一键注入」，写入补丁并自动重启网易云\n3. 点「一键卸载」自动还原，也可单独「重启网易云」",
         style: 0,
         rect: (20, 228, 340, 66),
     },
@@ -174,6 +174,8 @@ fn main() {
         }
         mark_terms_accepted();
     }
+
+    migrate_default_size();
 
     // 免责声明是模态的，这期间可能又有人点开了第二份，再确认一次
     if unsafe { focus_existing_window() } {
@@ -351,7 +353,11 @@ unsafe fn create_controls(hwnd: HWND) {
             let w: Vec<u16> = item.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
         }
-        let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+        let idx = SIZE_OPTIONS
+            .iter()
+            .position(|&v| v == DEFAULT_SIZE)
+            .unwrap_or(0);
+        let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
     }
 }
 
@@ -676,6 +682,14 @@ unsafe fn browse(hwnd: HWND) {
 /// 封面分辨率档位（与下拉框顺序一致）：0 = 原图（最大）
 const SIZE_OPTIONS: [u32; 5] = [0, 2000, 1600, 1080, 800];
 
+/// 没选过时的默认档位。
+///
+/// 取 1080 是折中：SMTC 缩略图比歌名晚到，图越大越慢
+/// （实测原生 5KB≈157ms、1080≈485ms、2000≈630ms），而壁纸软件又只在切歌那一瞬读一次。
+/// 1080 相对原生的 162 是 6.7 倍边长，桌面看已经够清楚，窗口又不至于拉太长。
+/// 想要更清晰可以在下拉里选 2000 / 原图，代价是快速连切时更容易撞上壁纸的旧图。
+const DEFAULT_SIZE: u32 = 1080;
+
 fn config_path() -> String {
     let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:".to_string());
     format!("{}\\ncm-smtc-config.txt", base)
@@ -700,7 +714,23 @@ fn read_config_size() -> u32 {
     std::fs::read_to_string(config_path())
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
+        .unwrap_or(DEFAULT_SIZE)
+}
+
+/// 默认档从「原图」改成 1080。老配置里如果存的是 0（原图），迁移一次；
+/// 迁移过就留个标记，用户之后自己选回「原图」不会再被覆盖。
+fn migrate_default_size() {
+    let marker = format!("{}.migrated-1080", config_path());
+    if Path::new(&marker).exists() {
+        return;
+    }
+    let current = std::fs::read_to_string(config_path())
+        .ok()
+        .map(|s| s.trim().to_string());
+    if matches!(current.as_deref(), Some("0")) {
+        let _ = std::fs::write(config_path(), DEFAULT_SIZE.to_string());
+    }
+    let _ = std::fs::write(marker, "1");
 }
 
 /// 让下拉框显示配置文件里的档位，避免界面显示「原图」而实际生效的是别的尺寸。

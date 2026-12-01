@@ -219,15 +219,26 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
 
 初版把所有封面 URL 都去参，导致 UI 的 webp 请求被改成 jpg 原图 → 前端封面渲染异常 → 网易云**静默退出**。修复后只改写 `type=jpg`，UI 完全无感。
 
-### 3.4 SMTC 会话复用兜底
+### 3.4 缩略图比歌名晚到 ~0.2 秒
 
-Hook 是主方案，但保留了一套"复用 SMTC 会话 + 文件监视"的兜底逻辑：
+补丁只改 URL，不碰 SMTC 会话。但有一件事值得记下来，它决定了壁纸软件会不会"卡在上一首"。
 
-1. 枚举顶层窗口，找类名以 **`MediaPlayer SMTC window`** 开头的窗口（网易云 SMTC 专用窗口）；
-2. `ISystemMediaTransportControlsInterop::GetForWindow(hwnd)` 拿到网易云正在用的 SMTC 会话；
-3. 每 2 秒监视封面文件，一旦更新就 `DisplayUpdater.SetThumbnail` 替换。
+用 `GlobalSystemMediaTransportControlsSessionManager` 每 100ms 采样一次，15 分钟内记录 21 次切歌：
 
-> 复用**同一会话**（而非另起），避免与网易云自带 SMTC 冲突。
+| 项目 | 数值 |
+|---|---|
+| 原生（162px，约 5 KB） | 中位 **157 ms**（41–864） |
+| 1080 档（约 148 KB） | 中位 **485 ms**（52–906） |
+| 2000 档（约 280 KB） | 中位 **630 ms**（213–1048） |
+
+也就是说：切歌瞬间，系统里的「歌名」已经变了，而「缩略图」还要等网易云把新图下完、解码完才换上。有些壁纸软件（例如某些 Wallpaper Engine 场景）只在媒体属性变化的那一刻读一次缩略图，读到的还是上一首的图，之后不再重读，于是一直停在旧封面上——把播放暂停再继续，或重启壁纸，它就恢复正常。
+
+补丁能做两件事：
+
+1. **把窗口压短**：默认档从「原图」改为 1080×1080（约 100–150 KB），滞后从 600 ms 级降到 400 ms 级；
+2. **协助纠错**：每次改写封面 URL 后约 2.5 秒，等缩略图真的写进去，再读出它的字节、包成一个新的流、`SetThumbnail` + `Update()` 提交一次。原样 `Update()` 没用——系统认为没有变化就不会发事件；换一个新流才会。日志里对应 `[nudge] 已带上当前封面（N 字节）重新提交`。
+
+实测那张 Wallpaper Engine 场景并不监听缩略图变化，所以第二步在它身上无效；这一步是给"愿意重读"的消费端准备的。
 
 ---
 
@@ -249,12 +260,12 @@ cargo build --release -p hijack
 
 ```bash
 # 补丁 DLL：只写版本信息
-python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/msimg32.dll - 1.0.6
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/msimg32.dll - 1.0.9
 cp target/x86_64-pc-windows-gnu/release/msimg32.dll tool/assets/
 
 # 工具 exe：写图标（多尺寸 ICO）+ 版本信息
 cargo build --release -p ncm-smtc-tool
-python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.6
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.9
 ```
 
 写入的资源：
@@ -282,11 +293,11 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll /d/CloudMusic/msimg32.dll
 
 ### 4.4 验证
 
-日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.6-smtconly`），用来确认进程里跑的到底是哪一版补丁：
+日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.9-repush`），用来确认进程里跑的到底是哪一版补丁：
 
 ```text
 [curl] 已 hook curl_easy_setopt: 0x7ff8... -> 0x7ff8...
-hijack worker 已启动（构建 v1.0.6-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
+hijack worker 已启动（构建 v1.0.9-repush，curl 改 URL 方案，封面尺寸 = 原图）
 [curl] 封面 URL 改写(target=0): .../xxx.jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0 -> .../xxx.jpg
 [curl] 界面封面放行（未改写）: .../xxx.jpg?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512
 ```
@@ -296,7 +307,7 @@ hijack worker 已启动（构建 v1.0.6-smtconly，curl 改 URL 方案，封面�
 指定档位（如 1600）：
 
 ```text
-hijack worker 已启动（构建 v1.0.6-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
+hijack worker 已启动（构建 v1.0.9-repush，curl 改 URL 方案，封面尺寸 = 1600x1600）
 [curl] 封面 URL 改写(target=1600): ...thumbnail=162y162&type=jpg... -> ...thumbnail=1600y1600&type=jpg...
 ```
 

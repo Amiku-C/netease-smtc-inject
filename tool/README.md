@@ -10,7 +10,7 @@
 
 1. 双击 `ncm-smtc-tool.exe`（单文件，无需安装）；
 2. 工具会**自动定位**网易云安装目录（注册表 → 运行中的进程 → 常见路径），也可点「浏览」手动选择 `cloudmusic.exe`；
-3. 在「封面分辨率」下拉里选一个档位（默认「原图」最大）；
+3. 在「封面分辨率」下拉里选一个档位（默认 **1080**；2000 / 原图更清晰，但快速连切时更容易撞上壁纸的旧图）；
 4. 点 **「一键注入」** → 写入补丁并自动重启网易云 → 系统封面变为所选分辨率的高清大图；
 5. 想恢复就点 **「一键卸载」**（自动还原并重启），无残留；也可点 **「重启网易云」** 单独重启；
 6. 右下角 **「项目主页」** 打开仓库（源码、文档、新版发布）。
@@ -24,7 +24,7 @@
 ```bash
 cargo build --release -p ncm-smtc-tool
 # 写入图标与版本信息（无 windres/rc.exe 时由脚本直接写 PE 资源节）
-python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe assets/icon.ico 1.0.6
+python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe assets/icon.ico 1.0.9
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 
@@ -44,7 +44,7 @@ python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-sm
 
 工具会把安装目录里的补丁和自身内嵌的这一版逐字节比对：
 
-- 标题栏显示版本号（如 `v1.0.6`），exe 与补丁 DLL 都写了文件版本，右键属性可查；
+- 标题栏显示版本号（如 `v1.0.9`），exe 与补丁 DLL 都写了文件版本，右键属性可查；
 - 目录里的补丁与内嵌版本不一致时，状态栏提示需重新注入；
 - 写入后若内容校验不一致（被杀软隔离/替换），会弹窗提示。
 

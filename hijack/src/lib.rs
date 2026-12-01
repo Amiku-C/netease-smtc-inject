@@ -1,7 +1,10 @@
 //! msimg32.dll 劫持版 payload
 //!
 //! 1) 转发 msimg32 的 5 个导出到 system32 真实 DLL，保证网易云 UI 绘制正常。
-//! 2) 复用网易云自带 SMTC 会话，把 Thumbnail 换成高清封面（切歌自动更新）。
+//! 2) 在 cloudmusic.dll 的导入表里挂 curl_easy_setopt 的 hook，把 SMTC 那一路
+//!    封面 URL 的缩略图参数去掉（或改成指定尺寸），让网易云自己去下高清图。
+//!
+//! 这里只做「改 URL」一件事：不碰 SMTC 会话、不写系统缩略图。
 //!
 //! 原理：网易云 cloudmusic.dll 静态导入了 MSIMG32.dll，且网易云目录没有自带它，
 //! 于是系统会优先从网易云安装目录加载本 DLL（Windows 搜索顺序：应用目录 > system32，
@@ -10,20 +13,23 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use windows::core::{HSTRING, Interface, PCSTR, w};
+use windows::core::{HSTRING, PCSTR, w};
 use windows::Win32::Foundation::{BOOL, FARPROC, HMODULE, HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{BLENDFUNCTION, GRADIENT_FILL, HDC, TRIVERTEX};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
 use windows::Win32::System::WinRT::{
-    RoGetActivationFactory, RoInitialize, ISystemMediaTransportControlsInterop,
+    ISystemMediaTransportControlsInterop, RoGetActivationFactory, RoInitialize,
     RO_INIT_MULTITHREADED,
 };
-use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::Media::SystemMediaTransportControls;
+use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
 use windows::Storage::Streams::{
-    DataWriter, IRandomAccessStream, InMemoryRandomAccessStream, RandomAccessStreamReference,
+    DataReader, DataWriter, IRandomAccessStream, InMemoryRandomAccessStream,
+    RandomAccessStreamReference,
 };
+use windows::core::Interface;
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId};
+use windows::Media::SystemMediaTransportControls;
 
 // ============================== msimg32 导出转发 ==============================
 
@@ -140,8 +146,13 @@ const CURL_IAT_SLOT_RVA: usize = 0x19f29d8;
 static REAL_CURL_SETOPT: OnceLock<usize> = OnceLock::new();
 /// 目标封面边长：0 = 原图（去参取最大），其他 = 指定边长（如 1600 = 1600×1600）
 static COVER_SIZE: OnceLock<u32> = OnceLock::new();
+/// 下一次"补推"的时间点（Unix 毫秒）。0 = 没有待办。
+/// 每改写一次 SMTC 封面 URL 就排一次：等网易云把图下完、换上之后再推一把，
+/// 让只在切歌瞬间读一次缩略图的壁纸软件有机会重读。
+static NUDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 构建标记。写进日志，用来确认当前跑的是哪一版 DLL（排查"改了没生效"时很有用）。
-const BUILD_TAG: &str = "v1.0.6-smtconly";
+const BUILD_TAG: &str = "v1.0.9-repush";
 
 /// 读 C 字符串（最长 4096 字节，防越界）。
 ///
@@ -283,6 +294,7 @@ unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usi
                 url, rewritten
             ));
             if let Ok(c) = std::ffi::CString::new(rewritten) {
+                schedule_nudge();
                 return real(curl, option, c.as_ptr() as usize);
             }
         } else if looks_like_interface_cover(&url) {
@@ -321,7 +333,7 @@ fn install_curl_hook() {
     }
 }
 
-// ============================== SMTC 高清封面维护 ==============================
+// ============================== 启动 ==============================
 
 #[no_mangle]
 extern "system" fn DllMain(_inst: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
@@ -348,29 +360,150 @@ fn worker() {
         format!("{target}x{target}")
     };
     log(&format!(
-        "hijack worker 已启动（构建 {BUILD_TAG}，curl 改 URL 方案，封面尺寸 = {mode}）"
+        "hijack worker 已启动（构建 {BUILD_TAG}，只改 URL + 补推，封面尺寸 = {mode}）"
     ));
 
-    // 兜底路径只在"有新鲜封面文件"时启用。
-    // 这个文件由早期的采集端写入，正常使用中并不存在；如果盲目启用，
-    // 会把上一次运行留下的旧封面盖到当前歌曲上（锁屏显示上一首的图）。
-    // 没有就到此为止，URL 改写这条路已经足够，不必留一个空转的线程。
-    if !fallback_cover_is_fresh() {
-        log("未发现近期生成的兜底封面，跳过 SMTC 会话兜底（只依赖 URL 改写）");
-        return;
-    }
-
+    // 常驻线程：到点就把 SMTC 状态再发布一次（见 schedule_nudge / nudge_smtc）。
     loop {
-        match acquire_smtc() {
-            Some(smtc) => {
-                log("已复用网易云 SMTC 会话，开始兜底维护高清封面");
-                maintain_cover(&smtc);
-                log("SMTC 会话失效，重新等待网易云重建...");
+        let at = NUDGE_AT.load(std::sync::atomic::Ordering::Relaxed);
+        if at != 0 {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if now >= at {
+                NUDGE_AT.store(0, std::sync::atomic::Ordering::Relaxed);
+                nudge_smtc();
             }
-            None => {}
         }
-        std::thread::sleep(std::time::Duration::from_secs(3));
+        std::thread::sleep(std::time::Duration::from_millis(150));
     }
+}
+
+/// 排一次补推：1.2 秒后执行（网易云下载 + 解码通常在这个时间内完成）。
+fn schedule_nudge() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    NUDGE_AT.store(now + 2500, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 找到本进程的 SMTC 窗口，把当前 DisplayUpdater 再提交一次。
+///
+/// 只是"重新发布一遍"，不改任何字段：如果网易云已经把新封面写进去了，
+/// 这一次发布会带着新封面，订阅方（壁纸软件）就有机会重读。
+fn nudge_smtc() -> bool {
+    let Some(hwnd) = find_smtc_window() else {
+        log("[nudge] 没找到 SMTC 窗口，跳过");
+        return false;
+    };
+    unsafe {
+        let Ok(interop) = RoGetActivationFactory::<ISystemMediaTransportControlsInterop>(
+            &HSTRING::from("Windows.Media.SystemMediaTransportControls"),
+        ) else {
+            log("[nudge] 取 interop 失败");
+            return false;
+        };
+        let smtc: SystemMediaTransportControls = match interop.GetForWindow(hwnd) {
+            Ok(s) => s,
+            Err(e) => {
+                log(&format!("[nudge] GetForWindow 失败：{e}"));
+                return false;
+            }
+        };
+        let Ok(updater) = smtc.DisplayUpdater() else {
+            log("[nudge] 取 DisplayUpdater 失败");
+            return false;
+        };
+        // 切歌瞬间网易云会先把缩略图清空，1~2 秒后才写入新图。
+        // 空着的时候推没有意义（还会让订阅方读到空封面），推迟重试。
+        let Some(bytes) = current_thumb_bytes() else {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            NUDGE_AT.store(now + 600, std::sync::atomic::Ordering::Relaxed);
+            log("[nudge] 封面还是空的，600ms 后重试");
+            return false;
+        };
+        // 关键：换一个「新的流」再提交。原样 Update() 时系统认为没有任何变化，
+        // 不会向订阅方发事件，壁纸软件自然收不到。
+        match republish_thumb(&updater, &bytes) {
+            Ok(()) => {
+                log(&format!("[nudge] 已带上当前封面（{} 字节）重新提交", bytes.len()));
+                true
+            }
+            Err(e) => {
+                log(&format!("[nudge] 提交失败：{e}"));
+                false
+            }
+        }
+    }
+}
+
+/// 把 JPEG 字节包成一个新的 SMTC 缩略图并提交。
+fn republish_thumb(
+    updater: &windows::Media::SystemMediaTransportControlsDisplayUpdater,
+    bytes: &[u8],
+) -> windows::core::Result<()> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let output = stream.GetOutputStreamAt(0)?;
+    let writer = DataWriter::CreateDataWriter(&output)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.get()?;
+    let _ = writer.DetachStream();
+    let ras: IRandomAccessStream = stream.cast()?;
+    let reference = RandomAccessStreamReference::CreateFromStream(&ras)?;
+    updater.SetThumbnail(&reference)?;
+    updater.Update()?;
+    Ok(())
+}
+
+/// 读出当前会话缩略图的原始字节；空封面返回 None。
+fn current_thumb_bytes() -> Option<Vec<u8>> {
+    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .and_then(|op| op.get())
+        .ok()?;
+    let session = mgr.GetCurrentSession().ok()?;
+    let props = session.TryGetMediaPropertiesAsync().and_then(|op| op.get()).ok()?;
+    let reference = props.Thumbnail().ok()?;
+    let stream = reference.OpenReadAsync().and_then(|op| op.get()).ok()?;
+    let size = stream.Size().ok()? as u32;
+    if size == 0 {
+        return None;
+    }
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    reader.LoadAsync(size).and_then(|op| op.get()).ok()?;
+    let mut buf = vec![0u8; size as usize];
+    reader.ReadBytes(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn find_smtc_window() -> Option<HWND> {
+    unsafe {
+        let mut result: Option<HWND> = None;
+        let lparam = LPARAM(&mut result as *mut Option<HWND> as isize);
+        let _ = EnumWindows(Some(find_smtc_cb), lparam);
+        result
+    }
+}
+
+unsafe extern "system" fn find_smtc_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let result = &mut *(lparam.0 as *mut Option<HWND>);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == std::process::id() {
+        let mut cls = [0u16; 256];
+        let n = GetClassNameW(hwnd, &mut cls);
+        let cls = String::from_utf16_lossy(&cls[..n as usize]);
+        if cls.starts_with("MediaPlayer SMTC window") {
+            *result = Some(hwnd);
+            return BOOL(0);
+        }
+    }
+    BOOL(1)
 }
 
 fn log(msg: &str) {
@@ -409,112 +542,14 @@ fn config_path() -> String {
     format!("{}\\ncm-smtc-config.txt", base)
 }
 
-/// 读取目标封面边长：0 = 原图，其他 = 指定边长（如 1600 = 1600×1600）。
-/// 配置文件不存在或解析失败时回退到 0（原图）。
+/// 读取目标封面边长：0 = 原图，其他 = 指定边长（如 2000 = 2000×2000）。
+/// 配置文件不存在或解析失败时用 1080：图越大越慢，SMTC 缩略图换得越晚，
+/// 壁纸软件就越容易在切歌瞬间读到上一首的封面。
 fn read_config() -> u32 {
     std::fs::read_to_string(config_path())
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-}
-
-/// 兜底封面文件是否是"刚生成的"（5 分钟内）。
-///
-/// 只有刚生成的才敢拿来覆盖 SMTC：旧文件对应的是上一首歌，盖上去就是错的封面。
-fn fallback_cover_is_fresh() -> bool {
-    let Ok(meta) = std::fs::metadata(cover_path()) else {
-        return false;
-    };
-    let Ok(mtime) = meta.modified() else {
-        return false;
-    };
-    match std::time::SystemTime::now().duration_since(mtime) {
-        Ok(age) => age.as_secs() < 300,
-        Err(_) => true, // mtime 在未来，说明刚写入
-    }
-}
-
-fn cover_path() -> String {
-    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| "C:".to_string());
-    format!("{}\\ncm-smtc-cover.jpg", base)
-}
-
-/// 枚举顶层窗口，找类名以 "MediaPlayer SMTC window" 开头的窗口（网易云 SMTC 专用窗口）。
-fn find_smtc_window() -> Option<HWND> {
-    unsafe {
-        let mut result: Option<HWND> = None;
-        let lparam = LPARAM(&mut result as *mut Option<HWND> as isize);
-        let _ = EnumWindows(Some(find_smtc_cb), lparam);
-        result
-    }
-}
-
-unsafe extern "system" fn find_smtc_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let result = &mut *(lparam.0 as *mut Option<HWND>);
-    let cur = std::process::id();
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if pid == cur {
-        let mut cls = [0u16; 256];
-        let n = GetClassNameW(hwnd, &mut cls);
-        let cls = String::from_utf16_lossy(&cls[..n as usize]);
-        if cls.starts_with("MediaPlayer SMTC window") {
-            *result = Some(hwnd);
-            return BOOL(0);
-        }
-    }
-    BOOL(1)
-}
-
-/// 复用网易云正在使用的 SMTC 会话（通过 MediaPlayer SMTC window 取控制器）。
-fn acquire_smtc() -> Option<SystemMediaTransportControls> {
-    let hwnd = find_smtc_window()?;
-    unsafe {
-        let interop: ISystemMediaTransportControlsInterop = RoGetActivationFactory(&HSTRING::from(
-            "Windows.Media.SystemMediaTransportControls",
-        ))
-        .ok()?;
-        interop.GetForWindow(hwnd).ok()
-    }
-}
-
-/// 把 JPEG 字节写入 SMTC 会话的 Thumbnail 并提交。
-fn set_cover(smtc: &SystemMediaTransportControls, jpeg: &[u8]) -> windows::core::Result<()> {
-    let stream = InMemoryRandomAccessStream::new()?;
-    let output = stream.GetOutputStreamAt(0)?;
-    let writer = DataWriter::CreateDataWriter(&output)?;
-    writer.WriteBytes(jpeg)?;
-    writer.StoreAsync()?.get()?;
-    let _ = writer.DetachStream();
-
-    let ras: IRandomAccessStream = stream.cast()?;
-    let reference = RandomAccessStreamReference::CreateFromStream(&ras)?;
-
-    let updater = smtc.DisplayUpdater()?;
-    updater.SetThumbnail(&reference)?;
-    updater.Update()?;
-    Ok(())
-}
-
-/// 持续监视封面文件，一旦更新（切歌后 bridge 写入高清封面）就替换 SMTC Thumbnail。
-fn maintain_cover(smtc: &SystemMediaTransportControls) {
-    let mut last_mtime: Option<std::time::SystemTime> = None;
-    loop {
-        if let Ok(meta) = std::fs::metadata(cover_path()) {
-            if let Ok(mtime) = meta.modified() {
-                if last_mtime != Some(mtime) {
-                    last_mtime = Some(mtime);
-                    if let Ok(bytes) = std::fs::read(cover_path()) {
-                        match set_cover(smtc, &bytes) {
-                            Ok(()) => log(&format!("已替换 SMTC 封面（{} 字节）", bytes.len())),
-                            Err(e) => log(&format!("替换封面失败：{e}")),
-                        }
-                    }
-                }
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_secs(2));
-    }
+        .unwrap_or(1080)
 }
 
 #[cfg(test)]
