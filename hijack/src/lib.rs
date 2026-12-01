@@ -141,11 +141,14 @@ static REAL_CURL_SETOPT: OnceLock<usize> = OnceLock::new();
 /// 目标封面边长：0 = 原图（去参取最大），其他 = 指定边长（如 1600 = 1600×1600）
 static COVER_SIZE: OnceLock<u32> = OnceLock::new();
 /// 构建标记。写进日志，用来确认当前跑的是哪一版 DLL（排查"改了没生效"时很有用）。
-const BUILD_TAG: &str = "v1.0.4-smtconly";
+const BUILD_TAG: &str = "v1.0.5-smtconly";
 
-/// 读 C 字符串（最长 4096 字节，防越界）
+/// 读 C 字符串（最长 4096 字节，防越界）。
+///
+/// 按字节收集再整体解码：逐字节 push(char) 会把 UTF-8 多字节字符拆成乱码
+/// （URL 查询串里偶尔带中文，比如分享链接的 title 参数）。
 fn read_cstr(p: *const u8) -> String {
-    let mut s = String::new();
+    let mut bytes: Vec<u8> = Vec::with_capacity(512);
     unsafe {
         let mut q = p;
         for _ in 0..4096 {
@@ -153,11 +156,11 @@ fn read_cstr(p: *const u8) -> String {
             if c == 0 {
                 break;
             }
-            s.push(c as char);
+            bytes.push(c);
             q = q.add(1);
         }
     }
-    s
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// SMTC 缩略图的最大边长。
@@ -351,11 +354,10 @@ fn worker() {
     // 兜底路径只在"有新鲜封面文件"时启用。
     // 这个文件由早期的采集端写入，正常使用中并不存在；如果盲目启用，
     // 会把上一次运行留下的旧封面盖到当前歌曲上（锁屏显示上一首的图）。
+    // 没有就到此为止，URL 改写这条路已经足够，不必留一个空转的线程。
     if !fallback_cover_is_fresh() {
         log("未发现近期生成的兜底封面，跳过 SMTC 会话兜底（只依赖 URL 改写）");
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(3600));
-        }
+        return;
     }
 
     loop {
@@ -373,6 +375,16 @@ fn worker() {
 
 fn log(msg: &str) {
     use std::io::Write;
+    // 日志只用来排查问题；长期使用下（每次启动都写几行）会一直变长，
+    // 超过 256 KB 就在本次启动时清空重来，避免无限膨胀。
+    static ROTATED: OnceLock<()> = OnceLock::new();
+    ROTATED.get_or_init(|| {
+        if let Ok(meta) = std::fs::metadata(log_path()) {
+            if meta.len() > 256 * 1024 {
+                let _ = std::fs::remove_file(log_path());
+            }
+        }
+    });
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

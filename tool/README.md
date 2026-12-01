@@ -18,10 +18,14 @@
 
 ```bash
 cargo build --release -p ncm-smtc-tool
+# 写入图标与版本信息（无 windres/rc.exe 时由脚本直接写 PE 资源节）
+python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe assets/icon.ico 1.0.5
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 
 编译前需先把最新的 `msimg32.dll`（来自 `hijack/`）放到 `tool/assets/msimg32.dll`，工具会通过 `include_bytes!` 内嵌它。
+
+`assets/icon.ico` 是程序图标（`icon.png` 为 1024 源图），九档尺寸一起写进 exe；不跑打包脚本的话 exe 只有系统默认图标。界面按 Per-Monitor V2 处理 DPI，坐标以 96 DPI 为基准、运行时按 `GetDpiForSystem` 缩放。
 
 ## 原理
 
@@ -35,7 +39,7 @@ cargo build --release -p ncm-smtc-tool
 
 工具会把安装目录里的补丁和自身内嵌的这一版逐字节比对：
 
-- 标题栏显示版本号（如 `v1.0.4`）；
+- 标题栏显示版本号（如 `v1.0.5`），exe 与补丁 DLL 都写了文件版本，右键属性可查；
 - 目录里的补丁与内嵌版本不一致时，状态栏提示需重新注入；
 - 写入后若内容校验不一致（被杀软隔离/替换），会弹窗提示。
 

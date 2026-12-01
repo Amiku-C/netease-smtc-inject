@@ -243,7 +243,30 @@ cargo build --release -p hijack
 # 产物：target/x86_64-pc-windows-gnu/release/msimg32.dll
 ```
 
-### 4.2 部署
+### 4.2 打包（图标与版本资源）
+
+本机没有 `windres`，也没有 Windows SDK 的 `rc.exe`，`winres` / `embed-resource` 这类 build script 都跑不起来。图标和版本信息改用 `scripts/embed_resources.py` 直接按 PE 规范追加一个 `.rsrc` 节：
+
+```bash
+# 补丁 DLL：只写版本信息
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/msimg32.dll - 1.0.5
+cp target/x86_64-pc-windows-gnu/release/msimg32.dll tool/assets/
+
+# 工具 exe：写图标（多尺寸 ICO）+ 版本信息
+cargo build --release -p ncm-smtc-tool
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.5
+```
+
+写入的资源：
+
+| 类型 | 内容 |
+|---|---|
+| `RT_ICON` / `RT_GROUP_ICON`（ID 1） | 16 / 20 / 24 / 32 / 40 / 48 / 64 / 128 / 256 九档图标，窗口通过 `LoadIconW(hInstance, MAKEINTRESOURCE(1))` 取用 |
+| `RT_VERSION` | 文件版本、产品名称、原始文件名、MIT 许可 |
+
+注意脚本只接受还没有 `.rsrc` 节的 exe，每次都要先重新编译再跑，重复执行会直接报错退出。
+
+### 4.3 部署
 
 以本机安装路径 `D:\CloudMusic` 为例：
 
@@ -257,13 +280,13 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll /d/CloudMusic/msimg32.dll
 
 **卸载**：删除 `D:\CloudMusic\msimg32.dll` 即可，网易云恢复原状。
 
-### 4.3 验证
+### 4.4 验证
 
-日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.4-smtconly`），用来确认进程里跑的到底是哪一版补丁：
+日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.5-smtconly`），用来确认进程里跑的到底是哪一版补丁：
 
 ```text
 [curl] 已 hook curl_easy_setopt: 0x7ff8... -> 0x7ff8...
-hijack worker 已启动（构建 v1.0.4-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
+hijack worker 已启动（构建 v1.0.5-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
 [curl] 封面 URL 改写(target=0): .../xxx.jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0 -> .../xxx.jpg
 [curl] 界面封面放行（未改写）: .../xxx.jpg?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512
 ```
@@ -273,13 +296,15 @@ hijack worker 已启动（构建 v1.0.4-smtconly，curl 改 URL 方案，封面�
 指定档位（如 1600）：
 
 ```text
-hijack worker 已启动（构建 v1.0.4-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
+hijack worker 已启动（构建 v1.0.5-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
 [curl] 封面 URL 改写(target=1600): ...thumbnail=162y162&type=jpg... -> ...thumbnail=1600y1600&type=jpg...
 ```
 
 > 构建标记的意义：日志里没有这一行，说明进程加载的不是当前这版补丁，先重新注入，再做截图对比。
 
 图形工具同样做了版本校验：标题栏带版本号；目录里的补丁与本版内嵌的不一致时，状态栏提示需重新注入。
+
+exe 与 DLL 都写入了 `RT_VERSION` 资源，右键属性里的「文件版本」「产品名称」与构建标记一致；DLL 可以直接在网易云目录里右键看属性，不必打开工具。
 
 ---
 
@@ -340,7 +365,7 @@ hijack worker 已启动（构建 v1.0.4-smtconly，curl 改 URL 方案，封面�
 
 1. **版本锁定**：IAT 槽 RVA（`0x19f29d8`）依赖 `cloudmusic.dll` 的导入表布局，网易云大版本更新后可能失效，需重新定位。
 2. **更精确的拦截点**：当前实现只拦截 `music.126.net` 上 `type=jpg`、缩略图长边 ≤ 256 且不带 `enlarge=1` 的封面请求（即 SMTC 那一路）；如需彻底摆脱 URL 特征判断，可进一步 hook `SMTCWrapper` 设置封面的具体调用点（位于 `0x1b9820` 附近）。
-3. **兜底逻辑**：SMTC 会话复用 + 文件监视（`maintain_cover`）仍在代码中，作为 hook 失效时的降级路径，但只在 `%LOCALAPPDATA%\ncm-smtc-cover.jpg` 是 5 分钟内新写入时才启用。早期版本无条件启用，会用上一次留下的旧封面覆盖当前歌曲（表现为锁屏显示上一首的图），v1.0.4 起改为按新鲜度判断，日常使用中该路径实际上是关闭的。
+3. **兜底逻辑**：SMTC 会话复用 + 文件监视（`maintain_cover`）仍在代码中，作为 hook 失效时的降级路径，但只在 `%LOCALAPPDATA%\ncm-smtc-cover.jpg` 是 5 分钟内新写入时才启用。判断条件是文件在 5 分钟内被写过；否则宁可不动，也不用上一次留下的旧封面覆盖当前歌曲（那会表现为锁屏显示上一首的图）。日常使用中该路径实际上是关闭的。
 
 ---
 

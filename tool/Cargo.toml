@@ -1,6 +1,6 @@
 [package]
 name = "ncm-smtc-tool"
-version = "1.0.4"
+version = "1.0.5"
 edition = "2021"
 description = "网易云 SMTC 高清封面一键注入/卸载工具"
 
@@ -13,5 +13,6 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
 ] }

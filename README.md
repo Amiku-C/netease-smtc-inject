@@ -37,7 +37,7 @@
 
 **普通用户（推荐）**：到 [Releases](https://github.com/Amiku-C/netease-smtc-inject/releases/latest) 页面下载 `ncm-smtc-tool.exe`，双击运行即可：
 
-<p align="center"><img src="docs/tool-ui.png" width="734" alt="工具主界面：状态行、网易云位置、一键注入、一键卸载、重启网易云、封面分辨率下拉" /></p>
+<p align="center"><img src="docs/tool-ui.png" width="621" alt="工具主界面：状态行、网易云位置、一键注入、一键卸载、重启网易云、封面分辨率下拉" /></p>
 <p align="center"><em>主界面：自动定位安装目录，选好分辨率后点「一键注入」</em></p>
 
 1. 工具会自动定位网易云安装目录（也可点「浏览」手动选择）；
@@ -64,7 +64,8 @@
 | `scanner/` | 逆向分析用的跨进程内存扫描器（验证高清原图在内存里） |
 | `injector/`、`payload/` | 早期手动注入方案（已被 DLL 劫持取代，保留存档） |
 | `install.bat`、`uninstall.bat` 等 | 早期手动部署脚本（已被 GUI 工具取代，保留存档） |
-| `docs/` | 效果对比图（README 引用） |
+| `scripts/` | 打包与文档脚本：`embed_resources.py`（写图标/版本资源）、`capture_ui.py`（截界面图） |
+| `docs/` | 效果对比图与界面截图（README 引用） |
 | `TECHNICAL-DETAILED.md` | 技术文档（逆向分析、偏移速查、编译部署） |
 
 ## 从源码编译
@@ -78,8 +79,12 @@ cargo build --release -p hijack
 cp target/x86_64-pc-windows-gnu/release/msimg32.dll tool/assets/
 # 3. 编译一键工具
 cargo build --release -p ncm-smtc-tool
+# 4. 写入图标与版本信息（本机没有 windres/rc.exe，由脚本直接写 PE 资源节）
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.5
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
+
+图标与版本信息在第 4 步写入，跳过这步编译出来的 exe 用的是系统默认图标。
 
 ## 适用范围
 
@@ -109,7 +114,7 @@ cargo build --release -p ncm-smtc-tool
 
 **怎么确认注入的补丁是哪一版？**
 
-工具标题栏带版本号。目录里的补丁与工具自带的这一版不一致时，状态栏会提示，点一次「一键注入」覆盖即可。日志 `%LOCALAPPDATA%\ncm-smtc-inject.log` 每次启动记一行构建标记，可用来核对。
+工具标题栏带版本号；把 exe 和网易云目录里的 `msimg32.dll` 右键看属性，文件版本也能对上。目录里的补丁与工具自带的这一版不一致时，状态栏会提示，点一次「一键注入」覆盖即可。日志 `%LOCALAPPDATA%\ncm-smtc-inject.log` 每次启动记一行构建标记，可用来核对。
 
 ## 免责声明
 

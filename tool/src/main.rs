@@ -6,11 +6,14 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use windows::core::{HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetStockObject, SetBkMode, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH, HDC, TRANSPARENT, WHITE_BRUSH,
+    CreateFontW, DeleteObject, GetStockObject, SetBkMode, COLOR_WINDOW, DEFAULT_CHARSET,
+    CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HDC,
+    HGDIOBJ, OUT_TT_PRECIS, TRANSPARENT, WHITE_BRUSH,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -26,18 +29,27 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_PATHMUSTEXIST,
 };
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetDlgItem, GetMessageW, GetWindowLongPtrW,
-    GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONINFORMATION, MB_OK,
-    MSG, SW_SHOW, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, BS_PUSHBUTTON, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
+    CBS_DROPDOWNLIST, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA,
+    HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+    MESSAGEBOX_STYLE, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WM_COMMAND, WM_CREATE,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SETFONT, WNDCLASSW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 const MSIMG32_DLL: &[u8] = include_bytes!("../assets/msimg32.dll");
 const DLL_NAME: &str = "msimg32.dll";
+
+/// 本程序内嵌图标在资源节里的组图标 ID（scripts/embed_resources.py 写入）
+const ICON_RESOURCE_ID: usize = 1;
 
 const COMMON_PATHS: &[&str] = &[
     r"D:\CloudMusic",
@@ -58,30 +70,91 @@ const IDC_RESTART: i32 = 1008;
 const IDC_SIZE_LABEL: i32 = 1009;
 const IDC_SIZE_COMBO: i32 = 1010;
 
-/// WM_CTLCOLORSTATIC：静态控件询问画刷时的消息（winuser.h 定义，0x0138）
-const WM_CTLCOLORSTATIC: u32 = 0x0138;
+/// 程序版本。窗口标题、exe 文件属性、安装目录里的补丁构建标记三者保持一致，
+/// 方便确认用户手上跑的是哪一版。
+const APP_VERSION: &str = "1.0.5";
+
+/// 界面基准尺寸（96 DPI 下的像素）。所有坐标以此为准，运行时按 DPI 缩放。
+const BASE_W: i32 = 500;
+const BASE_H: i32 = 360;
+
+struct CtrlDef {
+    id: i32,
+    class: &'static str,
+    text: &'static str,
+    /// 额外样式（子窗口、可见、边框等公共样式由 make_ctrl 补齐）
+    style: u32,
+    rect: (i32, i32, i32, i32),
+}
+
+const CONTROLS: &[CtrlDef] = &[
+    CtrlDef { id: IDC_STATUS, class: "STATIC", text: "", style: 0, rect: (20, 18, 460, 26) },
+    CtrlDef { id: IDC_PATH_LABEL, class: "STATIC", text: "网易云位置：", style: 0, rect: (20, 62, 120, 22) },
+    CtrlDef { id: IDC_PATH_EDIT, class: "EDIT", text: "", style: 0, rect: (20, 86, 370, 26) },
+    CtrlDef { id: IDC_BROWSE, class: "BUTTON", text: "浏览", style: BS_PUSHBUTTON as u32, rect: (400, 84, 80, 30) },
+    CtrlDef { id: IDC_INJECT, class: "BUTTON", text: "一键注入", style: BS_PUSHBUTTON as u32, rect: (20, 140, 140, 40) },
+    CtrlDef { id: IDC_UNINSTALL, class: "BUTTON", text: "一键卸载", style: BS_PUSHBUTTON as u32, rect: (180, 140, 140, 40) },
+    CtrlDef { id: IDC_RESTART, class: "BUTTON", text: "重启网易云", style: BS_PUSHBUTTON as u32, rect: (340, 140, 140, 40) },
+    CtrlDef { id: IDC_SIZE_LABEL, class: "STATIC", text: "封面分辨率：", style: 0, rect: (20, 190, 120, 22) },
+    CtrlDef { id: IDC_SIZE_COMBO, class: "COMBOBOX", text: "", style: CBS_DROPDOWNLIST as u32, rect: (140, 188, 200, 200) },
+    CtrlDef {
+        id: IDC_HINT,
+        class: "STATIC",
+        text: "1. 先选封面分辨率（默认「原图」最完整）\n2. 点「一键注入」，写入补丁并自动重启网易云\n3. 点「一键卸载」自动还原，也可单独「重启网易云」",
+        style: 0,
+        rect: (20, 228, 460, 90),
+    },
+];
+
+/// 当前界面缩放系数（96 DPI 为 1.0），用 AtomicU32 存 f32 的位模式。
+static SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+static UI_FONT: AtomicIsize = AtomicIsize::new(0);
+
+fn scale() -> f32 {
+    f32::from_bits(SCALE_BITS.load(Ordering::Relaxed))
+}
+
+fn set_scale(s: f32) {
+    SCALE_BITS.store(s.to_bits(), Ordering::Relaxed);
+}
+
+fn px(v: i32) -> i32 {
+    (v as f32 * scale()).round() as i32
+}
 
 struct AppState {
     dir: String,
     injected: bool,
 }
 
-/// 程序版本。同时写进窗口标题，方便确认用户手上跑的是哪一版。
-const APP_VERSION: &str = "1.0.4";
-
 fn main() {
+    // 先声明 DPI 感知，否则系统会把整个窗口按 150% 位图拉伸，文字发虚。
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        set_scale(GetDpiForSystem() as f32 / 96.0);
+    }
+
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
     let class_name = HSTRING::from("NcmSmtcToolWnd");
     let title = HSTRING::from(format!("网易云 SMTC 高清封面注入器 v{APP_VERSION}"));
 
-    // 注册窗口类
+    // 图标取自 exe 自带的资源节（ID 1）；资源被剥掉时退回系统默认图标
+    let icon = unsafe {
+        let h = LoadIconW(instance, PCWSTR(ICON_RESOURCE_ID as *const u16)).unwrap_or_default();
+        if h.is_invalid() {
+            LoadIconW(HINSTANCE::default(), IDI_APPLICATION).unwrap_or_default()
+        } else {
+            h
+        }
+    };
+
     let wc = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: instance,
-        hIcon: unsafe { LoadIconW(HINSTANCE::default(), IDI_APPLICATION).unwrap_or_default() },
+        hIcon: icon,
         hCursor: unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default() },
         hbrBackground: HBRUSH((COLOR_WINDOW.0 as isize + 1) as *mut c_void),
         lpszMenuName: PCWSTR::null(),
@@ -91,22 +164,20 @@ fn main() {
         RegisterClassW(&wc);
     }
 
-    // 准备初始状态
     let dir = locate_cloudmusic();
     let injected = is_injected(&dir);
     let state = Box::new(AppState { dir, injected });
 
-    // 创建窗口（state 指针经 lpParam 传入，在 WM_CREATE 里挂到 GWLP_USERDATA）
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             &class_name,
             &title,
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            100,
-            100,
-            500,
-            360,
+            px(100),
+            px(100),
+            px(BASE_W),
+            px(BASE_H),
             HWND::default(),
             HMENU::default(),
             instance,
@@ -119,7 +190,6 @@ fn main() {
         let _ = ShowWindow(hwnd, SW_SHOW);
     }
 
-    // 消息循环
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -136,12 +206,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let state_ptr = (*cs).lpCreateParams as *mut AppState;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
             create_controls(hwnd);
-            set_default_font(hwnd);
+            apply_font(hwnd);
+            layout(hwnd);
+            sync_combo_from_config(hwnd);
             refresh_ui(hwnd);
             LRESULT(0)
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
+            let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
             match id {
                 IDC_INJECT => {
                     do_inject(hwnd);
@@ -155,17 +228,38 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     browse(hwnd);
                     refresh_ui(hwnd);
                 }
-                IDC_RESTART => {
-                    do_restart(hwnd);
-                }
+                IDC_RESTART => do_restart(hwnd),
+                IDC_SIZE_COMBO if u32::from(code) == CBN_SELCHANGE => write_config(hwnd),
                 _ => {}
             }
+            LRESULT(0)
+        }
+        // 窗口被拖到另一块缩放比例不同的显示器：按系统给的新 DPI 重排一次
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            set_scale(dpi as f32 / 96.0);
+            let r = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            apply_font(hwnd);
+            layout(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
+            }
+            let font = UI_FONT.swap(0, Ordering::SeqCst);
+            if font != 0 {
+                let _ = DeleteObject(HGDIOBJ(font as *mut c_void));
             }
             PostQuitMessage(0);
             LRESULT(0)
@@ -188,71 +282,61 @@ unsafe fn state_of(hwnd: HWND) -> &'static mut AppState {
 
 unsafe fn create_controls(hwnd: HWND) {
     let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
-    let child = WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0);
-
-    // 状态文本
-    make_ctrl(hwnd, instance, "STATIC", "", child, 20, 18, 460, 26, IDC_STATUS);
-    // 路径标签
-    make_ctrl(hwnd, instance, "STATIC", "网易云位置：", child, 20, 62, 120, 22, IDC_PATH_LABEL);
-    // 路径编辑框
-    make_ctrl(
-        hwnd, instance, "EDIT", "",
-        child | WINDOW_STYLE(WS_BORDER.0 | ES_AUTOHSCROLL as u32),
-        20, 86, 370, 26, IDC_PATH_EDIT,
-    );
-    // 浏览按钮
-    make_ctrl(
-        hwnd, instance, "BUTTON", "浏览",
-        child | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        400, 84, 80, 30, IDC_BROWSE,
-    );
-    // 注入按钮
-    make_ctrl(
-        hwnd, instance, "BUTTON", "一键注入",
-        child | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        20, 140, 140, 40, IDC_INJECT,
-    );
-    // 卸载按钮
-    make_ctrl(
-        hwnd, instance, "BUTTON", "一键卸载",
-        child | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        180, 140, 140, 40, IDC_UNINSTALL,
-    );
-    // 重启按钮
-    make_ctrl(
-        hwnd, instance, "BUTTON", "重启网易云",
-        child | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        340, 140, 140, 40, IDC_RESTART,
-    );
-    // 封面分辨率标签
-    make_ctrl(hwnd, instance, "STATIC", "封面分辨率：", child, 20, 190, 120, 22, IDC_SIZE_LABEL);
-    // 封面分辨率下拉（只读，不可自由输入）
-    let combo = CreateWindowExW(
-        WINDOW_EX_STYLE::default(),
-        &HSTRING::from("COMBOBOX"),
-        PCWSTR::null(),
-        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | CBS_DROPDOWNLIST as u32),
-        140,
-        188,
-        200,
-        200,
-        hwnd,
-        HMENU(IDC_SIZE_COMBO as isize as *mut c_void),
-        instance,
-        None,
-    )
-    .unwrap_or(HWND(std::ptr::null_mut()));
-    for item in ["原图（最大）", "2000 × 2000", "1600 × 1600", "1080 × 1080", "800 × 800"] {
-        let w: Vec<u16> = item.encode_utf16().chain(std::iter::once(0)).collect();
-        let _ = SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+    for c in CONTROLS {
+        let style = WINDOW_STYLE(c.style);
+        make_ctrl(hwnd, instance, c.class, c.text, style, 0, 0, 10, 10, c.id);
     }
-    let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
-    // 说明文本
-    make_ctrl(
-        hwnd, instance, "STATIC",
-        "1. 先选封面分辨率（默认「原图」最完整）\n2. 点「一键注入」，写入补丁并自动重启网易云\n3. 点「一键卸载」自动还原，也可单独「重启网易云」",
-        child, 20, 228, 460, 90, IDC_HINT,
+    if let Ok(combo) = GetDlgItem(hwnd, IDC_SIZE_COMBO) {
+        for item in ["原图（最大）", "2000 × 2000", "1600 × 1600", "1080 × 1080", "800 × 800"] {
+            let w: Vec<u16> = item.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+        }
+        let _ = SendMessageW(combo, CB_SETCURSEL, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 按当前 DPI 缩放，摆放所有子控件。
+unsafe fn layout(hwnd: HWND) {
+    for c in CONTROLS {
+        let (x, y, w, h) = c.rect;
+        if let Ok(hctl) = GetDlgItem(hwnd, c.id) {
+            let _ = MoveWindow(hctl, px(x), px(y), px(w), px(h), true);
+        }
+    }
+}
+
+/// 统一的界面字体：微软雅黑 UI，字号随 DPI 走（9pt）。
+/// 系统默认字体不跟随 DPI 缩放，高分屏下会显得又小又糊。
+unsafe fn apply_font(hwnd: HWND) {
+    let height = -((9.0 * 96.0 / 72.0) * scale()).round() as i32;
+    let font = CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_TT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        CLEARTYPE_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+        w!("Microsoft YaHei UI"),
     );
+    if font.0.is_null() {
+        return;
+    }
+    let old = UI_FONT.swap(font.0 as isize, Ordering::SeqCst);
+    if old != 0 {
+        let _ = DeleteObject(HGDIOBJ(old as *mut c_void));
+    }
+    for c in CONTROLS {
+        if let Ok(h) = GetDlgItem(hwnd, c.id) {
+            let _ = SendMessageW(h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+    }
 }
 
 unsafe fn make_ctrl(
@@ -269,11 +353,15 @@ unsafe fn make_ctrl(
 ) -> HWND {
     let class_h = HSTRING::from(class);
     let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut style = style | WS_CHILD | WS_VISIBLE;
+    if class == "EDIT" {
+        style |= WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32);
+    }
     CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         &class_h,
         PCWSTR(text_w.as_ptr()),
-        style | WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0),
+        style,
         x,
         y,
         w,
@@ -286,32 +374,15 @@ unsafe fn make_ctrl(
     .unwrap_or(HWND(std::ptr::null_mut()))
 }
 
-unsafe fn set_default_font(hwnd: HWND) {
-    let font = GetStockObject(DEFAULT_GUI_FONT);
-    for id in [
-        IDC_STATUS,
-        IDC_PATH_LABEL,
-        IDC_PATH_EDIT,
-        IDC_BROWSE,
-        IDC_INJECT,
-        IDC_UNINSTALL,
-        IDC_RESTART,
-        IDC_SIZE_LABEL,
-        IDC_HINT,
-    ] {
-        if let Ok(h) = GetDlgItem(hwnd, id) {
-            let _ = SendMessageW(h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
-        }
-    }
-}
-
 unsafe fn refresh_ui(hwnd: HWND) {
     let state = state_of(hwnd);
-    let status = if state.injected {
+    let status = if state.dir.trim().is_empty() {
+        "状态：未找到网易云，请点「浏览」选择安装目录".to_string()
+    } else if state.injected {
         if is_current_build(&state.dir) {
             format!("状态：已注入（v{APP_VERSION}，封面已生效）")
         } else {
-            "状态：已注入（旧版本补丁，请点「一键注入」覆盖更新）".to_string()
+            "状态：已注入（补丁需更新，请点「一键注入」）".to_string()
         }
     } else {
         "状态：未注入（网易云原始低清封面）".to_string()
@@ -327,11 +398,11 @@ unsafe fn refresh_ui(hwnd: HWND) {
 unsafe fn do_inject(hwnd: HWND) {
     let dir = read_dir_from_edit(hwnd);
     if dir.is_empty() {
-        msgbox(hwnd, "未找到网易云目录，请先点「浏览」选择", "提示");
+        msgbox(hwnd, "未找到网易云目录，请先点「浏览」选择", "提示", MB_ICONINFORMATION);
         return;
     }
     if !is_valid_cloudmusic_dir(&dir) {
-        msgbox(hwnd, "该目录下未找到 cloudmusic.exe，请确认路径是否正确", "警告");
+        msgbox(hwnd, "该目录下未找到 cloudmusic.exe，请确认路径是否正确", "警告", MB_ICONWARNING);
     }
     let target = Path::new(&dir).join(DLL_NAME);
 
@@ -354,6 +425,7 @@ unsafe fn do_inject(hwnd: HWND) {
                     hwnd,
                     "补丁已写入，但内容校验不一致：文件可能被杀软隔离或替换。\n\n请检查杀软的隔离区，把该目录加入信任后重试。",
                     "警告",
+                    MB_ICONWARNING,
                 );
             }
             state_of(hwnd).injected = true;
@@ -370,7 +442,7 @@ unsafe fn do_inject(hwnd: HWND) {
             } else {
                 ""
             };
-            msgbox(hwnd, &format!("注入失败：{e}{hint}"), "错误");
+            msgbox(hwnd, &format!("注入失败：{e}{hint}"), "错误", MB_ICONERROR);
         }
     }
 }
@@ -418,13 +490,13 @@ fn remove_with_retry(path: &Path) -> std::io::Result<()> {
 unsafe fn do_uninstall(hwnd: HWND) {
     let dir = read_dir_from_edit(hwnd);
     if dir.is_empty() {
-        msgbox(hwnd, "未找到网易云目录，请先点「浏览」选择", "提示");
+        msgbox(hwnd, "未找到网易云目录，请先点「浏览」选择", "提示", MB_ICONINFORMATION);
         return;
     }
     let target = Path::new(&dir).join(DLL_NAME);
     if !target.exists() {
         state_of(hwnd).injected = false;
-        msgbox(hwnd, "未检测到已注入的补丁，无需卸载。", "提示");
+        msgbox(hwnd, "未检测到已注入的补丁，无需卸载。", "提示", MB_ICONINFORMATION);
         return;
     }
     // 先退出网易云，释放被占用的补丁 DLL 文件
@@ -444,7 +516,7 @@ unsafe fn do_uninstall(hwnd: HWND) {
             } else {
                 ""
             };
-            msgbox(hwnd, &format!("卸载失败：{e}{hint}"), "错误");
+            msgbox(hwnd, &format!("卸载失败：{e}{hint}"), "错误", MB_ICONERROR);
         }
     }
 }
@@ -452,11 +524,11 @@ unsafe fn do_uninstall(hwnd: HWND) {
 unsafe fn do_restart(hwnd: HWND) {
     let dir = read_dir_from_edit(hwnd);
     if dir.is_empty() {
-        msgbox(hwnd, "未找到网易云目录，请先点「浏览」选择", "提示");
+        msgbox(hwnd, "未找到网易云目录，请先点「浏览」选择", "提示", MB_ICONINFORMATION);
         return;
     }
     if !is_valid_cloudmusic_dir(&dir) {
-        msgbox(hwnd, "该目录下未找到 cloudmusic.exe，无法重启", "警告");
+        msgbox(hwnd, "该目录下未找到 cloudmusic.exe，无法重启", "警告", MB_ICONWARNING);
         return;
     }
     write_config(hwnd);
@@ -467,11 +539,12 @@ unsafe fn restart_cloudmusic(hwnd: HWND, dir: &str, success_msg: &str) {
     kill_cloudmusic();
     std::thread::sleep(std::time::Duration::from_millis(800));
     match launch_cloudmusic(dir) {
-        Ok(_) => msgbox(hwnd, success_msg, "完成"),
+        Ok(_) => msgbox(hwnd, success_msg, "完成", MB_ICONINFORMATION),
         Err(e) => msgbox(
             hwnd,
             &format!("重启网易云失败：{e}\n\n请手动启动 cloudmusic.exe。"),
             "提示",
+            MB_ICONWARNING,
         ),
     }
 }
@@ -534,6 +607,23 @@ fn config_path() -> String {
     format!("{}\\ncm-smtc-config.txt", base)
 }
 
+/// 读取已保存的封面边长（补丁启动时读的是同一个文件）。
+fn read_config_size() -> u32 {
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// 让下拉框显示配置文件里的档位，避免界面显示「原图」而实际生效的是别的尺寸。
+unsafe fn sync_combo_from_config(hwnd: HWND) {
+    let size = read_config_size();
+    let idx = SIZE_OPTIONS.iter().position(|&v| v == size).unwrap_or(0);
+    if let Ok(h) = GetDlgItem(hwnd, IDC_SIZE_COMBO) {
+        let _ = SendMessageW(h, CB_SETCURSEL, WPARAM(idx), LPARAM(0));
+    }
+}
+
 /// 读取下拉框当前选择，把对应的尺寸值写入配置文件（DLL 启动时读取）。
 unsafe fn write_config(hwnd: HWND) {
     let sel = if let Ok(h) = GetDlgItem(hwnd, IDC_SIZE_COMBO) {
@@ -562,12 +652,12 @@ unsafe fn read_dir_from_edit(hwnd: HWND) -> String {
     String::new()
 }
 
-unsafe fn msgbox(hwnd: HWND, text: &str, caption: &str) {
+unsafe fn msgbox(hwnd: HWND, text: &str, caption: &str, icon: MESSAGEBOX_STYLE) {
     let _ = MessageBoxW(
         hwnd,
         &HSTRING::from(text),
         &HSTRING::from(caption),
-        MB_OK | MB_ICONINFORMATION,
+        MB_OK | icon,
     );
 }
 
@@ -652,9 +742,24 @@ fn is_current_build(dir: &str) -> bool {
     }
 }
 
+/// 读注册表里的安装目录。32 位安装器写在 WOW6432Node 下，
+/// 少数情况（64 位安装包或手工改过）只在原生视图里，两条都试。
 fn locate_from_registry() -> Option<String> {
+    const KEYS: [&str; 2] = [
+        "SOFTWARE\\WOW6432Node\\Netease\\CloudMusic",
+        "SOFTWARE\\Netease\\CloudMusic",
+    ];
+    for key in KEYS {
+        if let Some(dir) = registry_install_dir(key) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn registry_install_dir(subkey: &str) -> Option<String> {
     unsafe {
-        let subkey = HSTRING::from("SOFTWARE\\WOW6432Node\\Netease\\CloudMusic");
+        let subkey = HSTRING::from(subkey);
         let value = HSTRING::from("install_dir");
         let mut ty = REG_VALUE_TYPE(0);
         let mut size = 0u32;
