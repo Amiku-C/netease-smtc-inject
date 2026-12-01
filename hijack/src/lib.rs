@@ -158,13 +158,39 @@ fn read_cstr(p: *const u8) -> String {
     s
 }
 
+/// SMTC 缩略图的最大边长。
+///
+/// 网易云对同一张封面会按用途请求不同尺寸：
+/// - SMTC 用 135 / 162 的小图；
+/// - 播放界面、列表等用 512 / 720 的中等图（带 `enlarge=1`）。
+///
+/// 只改写不超过这个值的请求，界面自己的取图逻辑一律不碰。
+const SMTC_MAX_THUMB_EDGE: u32 = 256;
+
+/// 解析 `thumbnail=WxH` 的长边。没有该参数或解析失败返回 None。
+fn parse_thumbnail_edge(query: &str) -> Option<u32> {
+    for part in query.split('&') {
+        if let Some(v) = part.strip_prefix("thumbnail=") {
+            let mut it = v.split('y');
+            let w: u32 = it.next()?.parse().ok()?;
+            let h: u32 = it.next().and_then(|s| s.parse().ok()).unwrap_or(w);
+            return Some(w.max(h));
+        }
+    }
+    None
+}
+
 /// 改写 SMTC 封面 URL 的尺寸。
-/// - target == 0：去掉 `?` 后参数，取最大原图（2500×2500 左右）；
+/// - target == 0：去掉 `?` 后参数，取最大原图；
 /// - target > 0：把 `thumbnail=WxH` 的值替换为 `thumbnail=target x target`（如 1600×1600）。
 ///
-/// 只改写 SMTC 的 jpg 封面（type=jpg），UI 的 webp 封面原样放行。
-/// 原因：网易云前端 UI 用 webp 缩略图，SMTC 用 jpg 缩略图（thumbnail=162y162&type=jpg）。
-/// 若把 UI 的 webp 请求也改掉，会破坏前端封面渲染、导致网易云异常退出。
+/// 命中条件（三个都要满足）：
+/// 1. 域名是 music.126.net；
+/// 2. 是 jpg（SMTC 用 jpg；界面用 webp，改 webp 会导致网易云异常退出）；
+/// 3. thumbnail 长边 ≤ 256 且不带 `enlarge=1`（这两条用来区分 SMTC 小图和界面中等图）。
+///
+/// 播放界面请求的是 512 / 720 的封面，如果被换成原图，CEF 渲染时要做大幅降采样，
+/// 反而比正常的 512 缩略图更糊。所以界面请求原样放行。
 fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
     if !url.contains("music.126.net") {
         return None;
@@ -176,17 +202,20 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
     if !query.contains("type=jpg") {
         return None;
     }
+    // 界面的中等尺寸封面带 enlarge=1，不动
+    if query.contains("enlarge=1") {
+        return None;
+    }
+    // 只认 SMTC 的小缩略图；512/720 这类中等图放行
+    let edge = parse_thumbnail_edge(query)?;
+    if edge > SMTC_MAX_THUMB_EDGE {
+        return None;
+    }
     if target == 0 {
         // 原图模式：去掉所有参数
-        if query.contains("thumbnail") || query.contains("param") {
-            return Some(base.to_string());
-        }
-        return None;
+        return Some(base.to_string());
     }
     // 指定尺寸模式：只替换 thumbnail 参数的值，保留其余参数
-    if !query.contains("thumbnail=") {
-        return None;
-    }
     let mut out = String::with_capacity(url.len());
     for part in query.split('&') {
         if part.starts_with("thumbnail=") {
@@ -263,8 +292,10 @@ extern "system" fn DllMain(_inst: *mut c_void, reason: u32, _reserved: *mut c_vo
 }
 
 fn worker() {
-    // DLL 劫持发生在网易云启动早期，等它初始化完（CEF 加载、SMTC 窗口创建）。
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    // DLL 劫持发生在网易云启动早期，稍等片刻让 cloudmusic.dll 完成加载。
+    // install_curl_hook 内部还会循环等待 cloudmusic.dll，这里不必等太久，
+    // 否则启动初期的封面请求会漏掉。
+    std::thread::sleep(std::time::Duration::from_secs(1));
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
@@ -407,5 +438,49 @@ fn maintain_cover(smtc: &SystemMediaTransportControls) {
             }
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_cover_url;
+
+    const SMTC: &str = "https://p3.music.126.net/AAA==/1.jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0";
+    const PLAYER: &str = "https://p3.music.126.net/AAA==/1.jpg?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512";
+    const PLAYER_720: &str = "https://p4.music.126.net/BBB==/2.jpg?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=720y720";
+    const UI_WEBP: &str = "https://p3.music.126.net/AAA==/1.jpg?imageView&thumbnail=162y162&type=webp";
+
+    #[test]
+    fn smtc_135_and_162_get_rewritten() {
+        assert_eq!(rewrite_cover_url(SMTC, 0).as_deref(), Some("https://p3.music.126.net/AAA==/1.jpg"));
+        let r = rewrite_cover_url(SMTC, 2000).unwrap();
+        assert!(r.contains("thumbnail=2000y2000"), "{r}");
+        let r135 = rewrite_cover_url("https://p3.music.126.net/A==/1.jpg?imageView=&thumbnail=135y135&type=jpg", 1600).unwrap();
+        assert!(r135.contains("thumbnail=1600y1600"), "{r135}");
+    }
+
+    #[test]
+    fn player_covers_are_passed_through() {
+        assert!(rewrite_cover_url(PLAYER, 0).is_none());
+        assert!(rewrite_cover_url(PLAYER, 2000).is_none());
+        assert!(rewrite_cover_url(PLAYER_720, 0).is_none());
+    }
+
+    #[test]
+    fn medium_thumb_without_enlarge_is_passed_through() {
+        let url = "https://p3.music.126.net/AAA==/1.jpg?imageView&thumbnail=512y512&type=jpg";
+        assert!(rewrite_cover_url(url, 0).is_none());
+        assert!(rewrite_cover_url(url, 2000).is_none());
+    }
+
+    #[test]
+    fn webp_is_passed_through() {
+        assert!(rewrite_cover_url(UI_WEBP, 0).is_none());
+        assert!(rewrite_cover_url(UI_WEBP, 1600).is_none());
+    }
+
+    #[test]
+    fn other_host_is_passed_through() {
+        assert!(rewrite_cover_url("https://example.com/a.jpg?thumbnail=162y162&type=jpg", 0).is_none());
     }
 }

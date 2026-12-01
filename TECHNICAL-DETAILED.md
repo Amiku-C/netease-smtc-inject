@@ -153,24 +153,25 @@ unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usi
 
 安装流程：等 `cloudmusic.dll` 加载 → 定位 IAT 槽 → `VirtualProtect` 改可写 → 写入 hook 地址 → 恢复保护。
 
-### 3.3 尺寸改写：支持指定分辨率，只处理 SMTC 的 jpg
+### 3.3 尺寸改写：只处理 SMTC 的小缩略图
 
 ```rust
+/// SMTC 缩略图的最大边长。网易云 SMTC 用 135/162，界面用 512/720。
+const SMTC_MAX_THUMB_EDGE: u32 = 256;
+
 fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
     if !url.contains("music.126.net") { return None; }
     let qpos = url.find('?')?;
     let base = &url[..qpos];
     let query = &url[qpos + 1..];
-    if !query.contains("type=jpg") { return None; }  // 关键：webp（UI）放行
+    if !query.contains("type=jpg") { return None; }        // webp 是界面用图，放行
+    if query.contains("enlarge=1") { return None; }        // 界面中等图，放行
+    let edge = parse_thumbnail_edge(query)?;               // 解析 thumbnail=WxH 的长边
+    if edge > SMTC_MAX_THUMB_EDGE { return None; }         // 512/720 等中等图，放行
     if target == 0 {
-        // 原图模式：去掉所有参数，取封面原始最大尺寸
-        if query.contains("thumbnail") || query.contains("param") {
-            return Some(base.to_string());
-        }
-        return None;
+        return Some(base.to_string());                     // 原图模式：去掉全部参数
     }
-    // 指定尺寸模式：把 thumbnail=WxH 的值替换为 thumbnail=target x target
-    if !query.contains("thumbnail=") { return None; }
+    // 指定尺寸模式：只替换 thumbnail 的值，保留其余参数
     let mut out = String::with_capacity(url.len());
     for part in query.split('&') {
         if part.starts_with("thumbnail=") {
@@ -180,10 +181,33 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
         }
         out.push('&');
     }
-    out.pop(); // 去掉末尾多余的 &
+    out.pop();
     Some(format!("{base}?{out}"))
 }
 ```
+
+**命中条件（三条同时满足）**：
+
+| 条件 | 作用 |
+|---|---|
+| 域名含 `music.126.net` | 只处理网易云 CDN |
+| 查询串含 `type=jpg` | SMTC 用 jpg；界面用 webp（见下） |
+| `thumbnail` 长边 ≤ 256 且不含 `enlarge=1` | 区分 SMTC 小图与界面中图（见下） |
+
+**为什么要卡尺寸**：同一首歌，网易云会按用途请求多种尺寸。
+
+| 场景 | URL 特征 | 尺寸 |
+|---|---|---|
+| SMTC（锁屏 / 通知中心 / 壁纸软件） | `?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0` | 135 / 162 |
+| 播放界面、列表页 | `?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512` | 512 / 720 |
+
+v1.0.1 只判断了 `type=jpg`，把界面的 512 / 720 也一并换成了原图。CEF 渲染时要把 3000×3000 缩到 500 左右，降采样质量差，边缘出现锯齿、色块发脏——比原本的 512 缩略图还难看。日志里能直接看到这类改写：
+
+```text
+[curl] 封面 URL 改写(target=0): ...?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512 -> .../xxx.jpg
+```
+
+现在只改 ≤256 的小图，界面请求原样放行。v1.0.2 起生效。
 
 **两种模式**：
 - `target == 0`（默认，原图）：去掉 `?` 后全部参数，拿到封面原始尺寸（逐首不同，实测 800～3000 之间，见 5.2）。
