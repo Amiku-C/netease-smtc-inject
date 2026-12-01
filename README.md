@@ -20,10 +20,16 @@
 | 其他功能 | — | 无任何影响 |
 
 <p align="center">
-  <img src="docs/before.jpg" width="45%" alt="注入前" />
-  <img src="docs/after.jpg" width="45%" alt="注入后" />
+  <img src="docs/before.jpg" width="100%" alt="注入前：162×162 缩略图被放大到整屏，明显发虚" />
 </p>
-<p align="center"><em>左：注入前（162×162 低清）　右：注入后（高清原图）</em></p>
+<p align="center"><em>注入前：162×162 的缩略图被放大到整屏</em></p>
+
+<p align="center">
+  <img src="docs/after.jpg" width="100%" alt="注入后：同一首歌的高清原图" />
+</p>
+<p align="center"><em>注入后：同一首歌的高清原图</em></p>
+
+<sub>图片可点击查看原图（1080×607）。</sub>
 
 以上对比图取自 Wallpaper Engine 壁纸「麻匪 音频识别 悬浮窗 Media Player」（3840×2160，作者：麻匪）。这张壁纸会直接读取 Windows SMTC 的封面并放大铺满画面，162×162 的缩略图在这个尺寸下会明显发虚，正好能看出差别。感谢作者提供这么一张适合验证的壁纸。
 
@@ -86,7 +92,7 @@ cargo build --release -p ncm-smtc-tool
 
 按 `Win + A` 打开快速设置，如果上方出现了网易云音乐的播放卡片（歌名、歌手、封面都正常显示），说明 SMTC 已经正常开启。若壁纸软件读不到音乐信息，大概率是壁纸软件的问题，跟注入无关。
 
-<p align="center"><img src="docs/smtc-win-a.png" width="60%" alt="Win+A 快速设置里的网易云音乐播放卡片" /></p>
+<p align="center"><img src="docs/smtc-win-a.png" width="400" alt="Win+A 快速设置里的网易云音乐播放卡片" /></p>
 
 **注入后封面还是低清、或者歌曲信息不对？**
 
