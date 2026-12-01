@@ -131,15 +131,15 @@ AlphaBlend / DllInitialize / GradientFill / TransparentBlt / vSetDdrawflag
 
 **为何用 IAT Hook 而非 inline hook**：网易云 149 处 `curl_easy_setopt` 调用都走 `cloudmusic.dll` 导入表的**同一个 IAT 槽**，改这一个槽即可全局拦截，比 patch 函数头简单。
 
-**槽位怎么找（v1.0.10 起改为运行时解析）**：早期版本把这个槽的 RVA 写死成 `0x19f29d8`，那是 3.1.43.205627 的值。3.1.44 的 `.text` 增长了 `0xC000`，槽位后移到 `0x19e69d8`，写死的偏移就落到了 `.rdata` 的一个数据指针上——hook 没挂上，还把那块只读数据改坏了，日志却照样打印「已 hook」。
+**槽位怎么找（v1.0.10 起运行时解析）**：旧版写死 RVA `0x19f29d8`（3.1.43 的值）。3.1.44 的 `.text` 增长 `0xC000`，真实槽位后移到 `0x19e69d8`；写死的偏移落在 `.rdata` 的数据指针上，hook 未命中，同时误改了那块只读数据，日志仍打印「已 hook」。
 
-现在改为启动时解析 `cloudmusic.dll` 的内存 PE 头：DOS → `e_lfanew` → 可选头 → 数据目录项 1（导入表）→ 逐个 `IMAGE_IMPORT_DESCRIPTOR` 比对 DLL 名（`libcurl.dll`），再遍历 `OriginalFirstThunk` / `FirstThunk` 找 `curl_easy_setopt`，槽地址 = `模块基址 + FirstThunk + 序号 × 8`。装好后再用 `GetProcAddress(libcurl.dll, "curl_easy_setopt")` 和槽里的值比对一次，把结果写进日志：
+现在启动时解析 `cloudmusic.dll` 的内存 PE 头：DOS → `e_lfanew` → 可选头 → 数据目录项 1（导入表）→ 比对 `IMAGE_IMPORT_DESCRIPTOR` 的 DLL 名（`libcurl.dll`）→ 遍历 `OriginalFirstThunk` / `FirstThunk` 找 `curl_easy_setopt`，槽地址 = `模块基址 + FirstThunk + 序号 × 8`。装好后用 `GetProcAddress` 比对一次并记日志：
 
 ```
 [curl] hook 已安装并校验: 槽 RVA 0x19e69d8，原函数 libcurl.dll+0xeb65 (0x7ffa…eb65) -> hook 0x7ffa…1bc0
 ```
 
-定位不到（该版本不再静态导入 curl）时会明确写 `未找到 curl_easy_setopt 导入 —— 该版本不走 libcurl，补丁对它无效`，不再假装成功。
+定位不到时记录 `未找到 curl_easy_setopt 导入 —— 该版本不走 libcurl，补丁对它无效`。
 
 **hook 签名对齐**：`curl_easy_setopt` 虽是 C 变参函数，但恒为 3 个参数 `(curl, option, value)`；x64 调用约定下 `value` 固定在 `r8` 寄存器，所以 hook 函数签名可精确对齐：
 
@@ -238,9 +238,9 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
 | 1080 | ~148 KB | 中位 485 ms（52–906） |
 | 2000 | ~280 KB | 中位 630 ms（213–1048） |
 
-原因是网易云在切歌瞬间会先把缩略图清空，下载与解码完成后再写入新图。只读一次缩略图的消费端可能落在这段窗口里，表现为封面停留在上一首，直到重新装载壁纸。
+网易云切歌时先清空缩略图，下载与解码完成后再写入新图。只读一次缩略图的消费端可能落在这段窗口里，表现为封面停留在上一首，直到重新装载壁纸。
 
-这段窗口在原生状态（162px）下同样存在，最长一次采样到 864 ms，所以该现象并非注入引入；补丁只是把缩略图换成了更大的图，窗口随之变长。
+原生 162px 下这段窗口同样存在（最长 864 ms），因此该现象并非注入引入；补丁只是把图换大，窗口随之变长。
 
 对应的两个处理：
 
