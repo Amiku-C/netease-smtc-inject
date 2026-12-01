@@ -20,18 +20,18 @@
 | 其他功能 | — | 无任何影响 |
 
 <p align="center">
-  <img src="docs/before.jpg" width="100%" alt="注入前：162×162 缩略图被放大到整屏，明显发虚" />
+  <img src="docs/before.jpg" width="100%" alt="注入前：壁纸把 162×162 的缩略图铺满桌面，整屏发虚" />
 </p>
-<p align="center"><em>注入前：162×162 的缩略图被放大到整屏</em></p>
+<p align="center"><em>注入前：系统只给 162×162 的缩略图，壁纸把它铺满桌面</em></p>
 
 <p align="center">
-  <img src="docs/after.jpg" width="100%" alt="注入后：同一首歌的高清原图" />
+  <img src="docs/after.jpg" width="100%" alt="注入后：同一首歌、同一张壁纸，封面换成高清原图" />
 </p>
-<p align="center"><em>注入后：同一首歌的高清原图</em></p>
+<p align="center"><em>注入后：同一首歌、同一张壁纸，换成了原图</em></p>
 
 <sub>图片可点击查看原图（1080×607）。</sub>
 
-以上对比图取自 Wallpaper Engine 壁纸「麻匪 音频识别 悬浮窗 Media Player」（3840×2160，作者：麻匪）。这张壁纸会直接读取 Windows SMTC 的封面并放大铺满画面，162×162 的缩略图在这个尺寸下会明显发虚，正好能看出差别。感谢作者提供这么一张适合验证的壁纸。
+两张图是同一首歌（辞职信 / ChiliChill乐团）、同一张 Wallpaper Engine 壁纸（作者：HopeMoFai，画面左下角有署名），只隔了一次注入。这张壁纸会直接读取 Windows SMTC 的封面并铺满整块桌面，162×162 的缩略图放大到这个尺寸，连背景带卡片一起糊；换成原图之后细节才回得来。感谢作者提供这么一张适合验证的壁纸。
 
 ## 快速开始
 
@@ -112,7 +112,12 @@ python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-
 
 **注入会影响网易云界面里的封面吗？**
 
-不会。工具只改发给系统的那一路小图（135 / 162），播放界面、列表页的 512 / 720 原样放行。播放页封面发虚时，先按 `Win + A` 看系统卡片里的封面，再排查壁纸软件。
+不会。工具只改发给系统的那一路小图（135 / 162），播放界面、列表页的 512 / 720 原样放行。
+
+<p align="center"><img src="docs/player-ui.jpg" width="100%" alt="网易云播放界面：封面为界面自己的中等尺寸图，注入前后一致" /></p>
+<p align="center"><em>网易云自己的播放界面：这里用的是 512 / 720 的图，插件不动它</em></p>
+
+播放页封面发虚时，先按 `Win + A` 看系统卡片里的封面，再排查壁纸软件。
 
 **怎么确认注入的补丁是哪一版？**
 
