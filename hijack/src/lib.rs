@@ -141,7 +141,7 @@ static REAL_CURL_SETOPT: OnceLock<usize> = OnceLock::new();
 /// 目标封面边长：0 = 原图（去参取最大），其他 = 指定边长（如 1600 = 1600×1600）
 static COVER_SIZE: OnceLock<u32> = OnceLock::new();
 /// 构建标记。写进日志，用来确认当前跑的是哪一版 DLL（排查"改了没生效"时很有用）。
-const BUILD_TAG: &str = "v1.0.5-smtconly";
+const BUILD_TAG: &str = "v1.0.6-smtconly";
 
 /// 读 C 字符串（最长 4096 字节，防越界）。
 ///

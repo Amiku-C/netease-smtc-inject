@@ -1,6 +1,6 @@
 [package]
 name = "ncm-smtc-tool"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2021"
 description = "网易云 SMTC 高清封面一键注入/卸载工具"
 

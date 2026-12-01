@@ -34,13 +34,15 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetDlgItem, GetMessageW, GetWindowLongPtrW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetDlgItem, GetMessageW, GetWindowLongPtrW,
     GetWindowTextW, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow,
     TranslateMessage, BS_PUSHBUTTON, CBN_SELCHANGE, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL,
     CBS_DROPDOWNLIST, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA,
     HMENU, IDC_ARROW, IDI_APPLICATION, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, IDOK,
-    MESSAGEBOX_STYLE, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL, WM_COMMAND,
+    MESSAGEBOX_STYLE, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    WM_COMMAND,
     WM_CREATE,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_SETFONT, WNDCLASSW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
@@ -86,7 +88,10 @@ const IDC_REPO: i32 = 1011;
 
 /// 程序版本。窗口标题、exe 文件属性、安装目录里的补丁构建标记三者保持一致，
 /// 方便确认用户手上跑的是哪一版。
-const APP_VERSION: &str = "1.0.5";
+const APP_VERSION: &str = "1.0.6";
+
+/// 窗口类名。兼作单实例检测的依据（按类名找已有窗口）。
+const WINDOW_CLASS: &str = "NcmSmtcToolWnd";
 
 /// 界面基准尺寸（96 DPI 下的像素）。所有坐标以此为准，运行时按 DPI 缩放。
 const BASE_W: i32 = 500;
@@ -149,6 +154,12 @@ fn main() {
         set_scale(GetDpiForSystem() as f32 / 96.0);
     }
 
+    // 单实例：已经有一个在跑就把它提到前面，自己退出。
+    // 否则重复双击会岔出一串一模一样的窗口（每个都在等网易云、都在写同一份日志）。
+    if unsafe { focus_existing_window() } {
+        return;
+    }
+
     if !terms_accepted() {
         let choice = unsafe {
             MessageBoxW(
@@ -164,8 +175,13 @@ fn main() {
         mark_terms_accepted();
     }
 
+    // 免责声明是模态的，这期间可能又有人点开了第二份，再确认一次
+    if unsafe { focus_existing_window() } {
+        return;
+    }
+
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
-    let class_name = HSTRING::from("NcmSmtcToolWnd");
+    let class_name = HSTRING::from(WINDOW_CLASS);
     let title = HSTRING::from(format!("网易云 SMTC 高清封面注入器 v{APP_VERSION}"));
 
     // 图标取自 exe 自带的资源节（ID 1）；资源被剥掉时退回系统默认图标
@@ -304,6 +320,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// 按窗口类名找已经在运行的本程序；找到就还原、置前并返回 true。
+unsafe fn focus_existing_window() -> bool {
+    let class = HSTRING::from(WINDOW_CLASS);
+    if let Ok(hwnd) = FindWindowW(&class, PCWSTR::null()) {
+        if !hwnd.is_invalid() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            return true;
+        }
+    }
+    false
 }
 
 unsafe fn state_of(hwnd: HWND) -> &'static mut AppState {

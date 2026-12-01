@@ -249,12 +249,12 @@ cargo build --release -p hijack
 
 ```bash
 # 补丁 DLL：只写版本信息
-python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/msimg32.dll - 1.0.5
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/msimg32.dll - 1.0.6
 cp target/x86_64-pc-windows-gnu/release/msimg32.dll tool/assets/
 
 # 工具 exe：写图标（多尺寸 ICO）+ 版本信息
 cargo build --release -p ncm-smtc-tool
-python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.5
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.6
 ```
 
 写入的资源：
@@ -282,11 +282,11 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll /d/CloudMusic/msimg32.dll
 
 ### 4.4 验证
 
-日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.5-smtconly`），用来确认进程里跑的到底是哪一版补丁：
+日志文件 `%LOCALAPPDATA%\ncm-smtc-inject.log`（追加写，每次封面请求留一行）。启动时第一行带构建标记（当前为 `v1.0.6-smtconly`），用来确认进程里跑的到底是哪一版补丁：
 
 ```text
 [curl] 已 hook curl_easy_setopt: 0x7ff8... -> 0x7ff8...
-hijack worker 已启动（构建 v1.0.5-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
+hijack worker 已启动（构建 v1.0.6-smtconly，curl 改 URL 方案，封面尺寸 = 原图）
 [curl] 封面 URL 改写(target=0): .../xxx.jpg?imageView=&thumbnail=162y162&type=jpg&rotate=0&tostatic=0 -> .../xxx.jpg
 [curl] 界面封面放行（未改写）: .../xxx.jpg?xnos=1&imageView&enlarge=1&type=jpg&quality=95&thumbnail=512y512
 ```
@@ -296,7 +296,7 @@ hijack worker 已启动（构建 v1.0.5-smtconly，curl 改 URL 方案，封面�
 指定档位（如 1600）：
 
 ```text
-hijack worker 已启动（构建 v1.0.5-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
+hijack worker 已启动（构建 v1.0.6-smtconly，curl 改 URL 方案，封面尺寸 = 1600x1600）
 [curl] 封面 URL 改写(target=1600): ...thumbnail=162y162&type=jpg... -> ...thumbnail=1600y1600&type=jpg...
 ```
 

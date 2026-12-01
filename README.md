@@ -31,7 +31,7 @@
 
 <sub>图片可点击查看原图（1080×607）。</sub>
 
-两张图是同一张专辑封面（辞职信 / ChiliChill乐团）、同一张 Wallpaper Engine 壁纸（麻匪 音频识别 悬浮窗 Media Player 作者：Hope麻匪），只隔了一次注入。这张壁纸会直接读取 Windows SMTC 的封面并铺满整块桌面，162×162 的缩略图放大到这个尺寸，连背景带卡片一起糊；换成原图之后细节才回得来。感谢作者提供这么一张适合验证的壁纸。
+两张图是同一张专辑封面（辞职信 / ChiliChill乐团）、同一张 Wallpaper Engine 壁纸「麻匪 音频识别 悬浮窗 Media Player」（作者：Hope麻匪），只隔了一次注入。这张壁纸会直接读取 Windows SMTC 的封面并铺满整块桌面，162×162 的缩略图放大到这个尺寸，连背景带卡片一起糊；换成原图之后细节才回得来。感谢作者提供这么一张适合验证的壁纸。
 
 ## 快速开始
 
@@ -40,7 +40,7 @@
 <p align="center"><img src="docs/tool-ui.png" width="621" alt="工具主界面：状态行、网易云位置、一键注入、一键卸载、重启网易云、封面分辨率下拉" /></p>
 <p align="center"><em>主界面：自动定位安装目录，选好分辨率后点「一键注入」</em></p>
 
-首次运行会先弹一次免责声明（说明 DLL 劫持的原理、卸载方式和风险），点「确定」后进入；右下角「项目主页」可以直接打开仓库，查文档或下载新版。
+首次运行会先弹一次免责声明（说明 DLL 劫持的原理、卸载方式和风险），点「确定」后进入；右下角「项目主页」可以直接打开仓库，查文档或下载新版。工具只允许开一个窗口——重复双击只是把已经打开的那个提到前面。
 
 1. 工具会自动定位网易云安装目录（也可点「浏览」手动选择）；
 2. 在「封面分辨率」下拉里选一个档位（默认「原图」，画质最完整；往下选只是让文件更小，不会超过原图尺寸）；
@@ -82,7 +82,7 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll tool/assets/
 # 3. 编译一键工具
 cargo build --release -p ncm-smtc-tool
 # 4. 写入图标与版本信息（本机没有 windres/rc.exe，由脚本直接写 PE 资源节）
-python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.5
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.6
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 

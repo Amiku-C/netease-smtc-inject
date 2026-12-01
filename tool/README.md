@@ -15,6 +15,8 @@
 5. 想恢复就点 **「一键卸载」**（自动还原并重启），无残留；也可点 **「重启网易云」** 单独重启；
 6. 右下角 **「项目主页」** 打开仓库（源码、文档、新版发布）。
 
+工具同一时间只允许开一个窗口：重复双击只会把已经打开的那个提到前面，不会岔出第二个。
+
 > 若网易云装在 `C:\Program Files` 等受保护目录，请右键「以管理员身份运行」。
 
 ## 编译
@@ -22,7 +24,7 @@
 ```bash
 cargo build --release -p ncm-smtc-tool
 # 写入图标与版本信息（无 windres/rc.exe 时由脚本直接写 PE 资源节）
-python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe assets/icon.ico 1.0.5
+python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe assets/icon.ico 1.0.6
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 
@@ -42,7 +44,7 @@ python ../scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-sm
 
 工具会把安装目录里的补丁和自身内嵌的这一版逐字节比对：
 
-- 标题栏显示版本号（如 `v1.0.5`），exe 与补丁 DLL 都写了文件版本，右键属性可查；
+- 标题栏显示版本号（如 `v1.0.6`），exe 与补丁 DLL 都写了文件版本，右键属性可查；
 - 目录里的补丁与内嵌版本不一致时，状态栏提示需重新注入；
 - 写入后若内容校验不一致（被杀软隔离/替换），会弹窗提示。
 
