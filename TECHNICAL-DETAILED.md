@@ -129,13 +129,22 @@ AlphaBlend / DllInitialize / GradientFill / TransparentBlt / vSetDdrawflag
 
 ### 3.2 IAT Hook `curl_easy_setopt`
 
-**为何用 IAT Hook 而非 inline hook**：网易云 149 处 `curl_easy_setopt` 调用都走 `cloudmusic.dll` 导入表的**同一个 IAT 槽**（RVA `0x19f29d8`），改这一个槽即可全局拦截，比 patch 函数头简单。
+**为何用 IAT Hook 而非 inline hook**：网易云 149 处 `curl_easy_setopt` 调用都走 `cloudmusic.dll` 导入表的**同一个 IAT 槽**，改这一个槽即可全局拦截，比 patch 函数头简单。
+
+**槽位怎么找（v1.0.10 起改为运行时解析）**：早期版本把这个槽的 RVA 写死成 `0x19f29d8`，那是 3.1.43.205627 的值。3.1.44 的 `.text` 增长了 `0xC000`，槽位后移到 `0x19e69d8`，写死的偏移就落到了 `.rdata` 的一个数据指针上——hook 没挂上，还把那块只读数据改坏了，日志却照样打印「已 hook」。
+
+现在改为启动时解析 `cloudmusic.dll` 的内存 PE 头：DOS → `e_lfanew` → 可选头 → 数据目录项 1（导入表）→ 逐个 `IMAGE_IMPORT_DESCRIPTOR` 比对 DLL 名（`libcurl.dll`），再遍历 `OriginalFirstThunk` / `FirstThunk` 找 `curl_easy_setopt`，槽地址 = `模块基址 + FirstThunk + 序号 × 8`。装好后再用 `GetProcAddress(libcurl.dll, "curl_easy_setopt")` 和槽里的值比对一次，把结果写进日志：
+
+```
+[curl] hook 已安装并校验: 槽 RVA 0x19e69d8，原函数 libcurl.dll+0xeb65 (0x7ffa…eb65) -> hook 0x7ffa…1bc0
+```
+
+定位不到（该版本不再静态导入 curl）时会明确写 `未找到 curl_easy_setopt 导入 —— 该版本不走 libcurl，补丁对它无效`，不再假装成功。
 
 **hook 签名对齐**：`curl_easy_setopt` 虽是 C 变参函数，但恒为 3 个参数 `(curl, option, value)`；x64 调用约定下 `value` 固定在 `r8` 寄存器，所以 hook 函数签名可精确对齐：
 
 ```rust
 const CURLOPT_URL: i32 = 10002;              // CURLOPT_URL 选项值
-const CURL_IAT_SLOT_RVA: usize = 0x19f29d8;  // curl_easy_setopt 的 IAT 槽 RVA
 
 unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usize) -> i32 {
     let real: F = ...;                        // 原函数地址（安装 hook 前保存）
@@ -151,7 +160,7 @@ unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usi
 }
 ```
 
-安装流程：等 `cloudmusic.dll` 加载 → 定位 IAT 槽 → `VirtualProtect` 改可写 → 写入 hook 地址 → 恢复保护。
+安装流程：等 `cloudmusic.dll` 加载 → 解析导入表定位槽 → `VirtualProtect` 改可写 → 写入 hook 地址 → 恢复保护 → 用 `GetProcAddress` 校验并记日志。
 
 ### 3.3 尺寸改写：只处理 SMTC 的小缩略图
 
@@ -372,7 +381,7 @@ exe 与 DLL 都写入了 `RT_VERSION` 资源，右键属性里的「文件版本
 
 ## 6. 局限与后续方向
 
-1. **版本锁定**：IAT 槽 RVA（`0x19f29d8`）依赖 `cloudmusic.dll` 的导入表布局，网易云大版本更新后可能失效，需重新定位。
+1. **版本适配**：IAT 槽位不再写死，启动时按 `libcurl!curl_easy_setopt` 的名字在导入表里定位，客户端小版本更新（如 3.1.44）自动适配；只有当某版本彻底不再静态导入 curl 时才需要另找作用点（日志会写明「未找到 curl_easy_setopt」）。
 2. **更精确的拦截点**：当前实现只拦截 `music.126.net` 上 `type=jpg`、缩略图长边 ≤ 256 且不带 `enlarge=1` 的封面请求（即 SMTC 那一路）；如需彻底摆脱 URL 特征判断，可进一步 hook `SMTCWrapper` 设置封面的具体调用点（位于 `0x1b9820` 附近）。
 3. **兜底逻辑**：SMTC 会话复用 + 文件监视（`maintain_cover`）仍在代码中，作为 hook 失效时的降级路径，但只在 `%LOCALAPPDATA%\ncm-smtc-cover.jpg` 是 5 分钟内新写入时才启用。判断条件是文件在 5 分钟内被写过；否则宁可不动，也不用上一次留下的旧封面覆盖当前歌曲（那会表现为锁屏显示上一首的图）。日常使用中该路径实际上是关闭的。
 
@@ -380,15 +389,15 @@ exe 与 DLL 都写入了 `RT_VERSION` 资源，右键属性里的「文件版本
 
 ## 7. 附录：关键偏移速查表
 
-> 均基于网易云音乐 **3.1.43.205627** 的 `cloudmusic.dll`（ImageBase 固定加载时）。
+> 均基于网易云音乐 **3.1.43.205627** 的 `cloudmusic.dll`（ImageBase 固定加载时）；IAT 槽一行额外标注了 3.1.44.205670 的值，仅供核对——代码里是按名字解析的，不写死。
 
 | 目标 | 偏移 / RVA | 说明 |
 |---|---|---|
 | `WinRTUtilsSMTCCreate` 字符串 | 文件偏移 `0x1db1568` | cloudmusic.dll 动态加载 winrt_utils |
-| `curl_easy_setopt` IAT 槽 | RVA `0x19f29d8` | hook 写入点 |
+| `curl_easy_setopt` IAT 槽 | 3.1.43：`0x19f29d8` / 3.1.44：`0x19e69d8`（运行时解析） | hook 写入点 |
 | `CURLOPT_URL` | `10002` (0x2712) | 拦截的选项值 |
 | `SMTCWrapper` 设置封面方法区 | RVA `0x1b9820`（约） | 含 `SMTC thumbnail=` 日志引用 |
-| SMTC 缩略图 URL 特征 | `?imageView=&thumbnail=162y162&type=jpg`（另有 `135y135`） | 尺寸改写目标 |
+| SMTC 缩略图 URL 特征 | `?thumbnail=162y162&type=jpg`（3.1.44 实测下发 `108y108`） | 尺寸改写目标 |
 | UI 缩略图 URL 特征 | `?imageView=&thumbnail=...&type=webp` | 必须放行 |
 | `winrt_utils.dll` 导出 | `WinRTUtilsSMTCCreate @0x4880` / `Destroy @0x4910` | SMTC 桥 |
 

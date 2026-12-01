@@ -88,7 +88,7 @@ const IDC_REPO: i32 = 1011;
 
 /// 程序版本。窗口标题、exe 文件属性、安装目录里的补丁构建标记三者保持一致，
 /// 方便确认用户手上跑的是哪一版。
-const APP_VERSION: &str = "1.0.9";
+const APP_VERSION: &str = "1.0.10";
 
 /// 窗口类名。兼作单实例检测的依据（按类名找已有窗口）。
 const WINDOW_CLASS: &str = "NcmSmtcToolWnd";

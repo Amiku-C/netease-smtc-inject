@@ -82,7 +82,7 @@ cp target/x86_64-pc-windows-gnu/release/msimg32.dll tool/assets/
 # 3. 编译一键工具
 cargo build --release -p ncm-smtc-tool
 # 4. 写入图标与版本信息（本机没有 windres/rc.exe，由脚本直接写 PE 资源节）
-python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.9
+python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe tool/assets/icon.ico 1.0.10
 # 产物：target/x86_64-pc-windows-gnu/release/ncm-smtc-tool.exe
 ```
 
@@ -96,7 +96,7 @@ python scripts/embed_resources.py target/x86_64-pc-windows-gnu/release/ncm-smtc-
 - **旧版本客户端用不了**。没有自带 SMTC 功能的老版本装上也不会有任何效果，请不要安装。
 - **不是给其它 SMTC 插件打补丁**。本项目只改写网易云自己发出的封面请求，不修改、不兼容、也不修复任何第三方 SMTC 插件。
 
-已验证版本：网易云音乐 PC 端 **3.1.43.205627**。补丁依赖 `cloudmusic.dll` 的导入表布局（IAT 槽 RVA），网易云大版本更新后可能失效，届时需按 [TECHNICAL-DETAILED.md](TECHNICAL-DETAILED.md) 附录重新定位偏移。
+已验证版本：网易云音乐 PC 端 **3.1.43.205627** 与 **3.1.44.205670**。补丁不写死 IAT 槽偏移——启动时解析 `cloudmusic.dll` 的导入表，按 `libcurl!curl_easy_setopt` 的名字定位槽位，客户端小版本更新不会失效；只有当某个版本彻底不再静态导入 `curl_easy_setopt`（例如换了网络栈）时才没有作用点，日志会明确写「未找到 curl_easy_setopt」，不会再出现「显示已注入、封面却没变」的含糊状态。
 
 ## 常见问题
 

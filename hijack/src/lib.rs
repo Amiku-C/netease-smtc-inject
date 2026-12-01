@@ -140,8 +140,6 @@ pub unsafe extern "system" fn vSetDdrawflag(dwflags: u32, dwflagmask: u32) -> u3
 
 /// libcurl CURLOPT_URL 选项值
 const CURLOPT_URL: i32 = 10002;
-/// cloudmusic.dll 导入表中 curl_easy_setopt 的 IAT 槽 RVA（相对 ImageBase）
-const CURL_IAT_SLOT_RVA: usize = 0x19f29d8;
 /// 原 curl_easy_setopt 函数地址
 static REAL_CURL_SETOPT: OnceLock<usize> = OnceLock::new();
 /// 目标封面边长：0 = 原图（去参取最大），其他 = 指定边长（如 1600 = 1600×1600）
@@ -152,7 +150,7 @@ static COVER_SIZE: OnceLock<u32> = OnceLock::new();
 static NUDGE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// 构建标记。写进日志，用来确认当前跑的是哪一版 DLL（排查"改了没生效"时很有用）。
-const BUILD_TAG: &str = "v1.0.9-repush";
+const BUILD_TAG: &str = "v1.0.10-dynamic";
 
 /// 读 C 字符串（最长 4096 字节，防越界）。
 ///
@@ -202,7 +200,9 @@ fn parse_thumbnail_edge(query: &str) -> Option<u32> {
 ///
 /// 命中条件（三个都要满足）：
 /// 1. 域名是 music.126.net；
-/// 2. 是 jpg（SMTC 用 jpg；界面用 webp，改 webp 会导致网易云异常退出）；
+/// 2. 不是 webp / png 这类界面专用格式（SMTC 用 jpg；改 webp 会让网易云异常退出）；
+///    新版本若干脆不带 `type` 参数，仍按 jpg 处理——否则一刀切要求 `type=jpg` 会在
+///    参数微调后整片漏掉；
 /// 3. thumbnail 长边 ≤ 256 且不带 `enlarge=1`（这两条用来区分 SMTC 小图和界面中等图）。
 ///
 /// 播放界面请求的是 512 / 720 的封面，如果被换成原图，CEF 渲染时要做大幅降采样，
@@ -214,8 +214,8 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
     let qpos = url.find('?')?;
     let base = &url[..qpos];
     let query = &url[qpos + 1..];
-    // 关键过滤：只有 jpg（SMTC）封面才改写；webp（UI）封面放行
-    if !query.contains("type=jpg") {
+    // 关键过滤：webp / png 是界面自己用的格式，改了会让客户端渲染异常甚至静默退出
+    if query.contains("type=webp") || query.contains("type=png") || query.contains("type=gif") {
         return None;
     }
     // 界面的中等尺寸封面带 enlarge=1，不动
@@ -247,7 +247,7 @@ fn rewrite_cover_url(url: &str, target: u32) -> Option<String> {
 
 /// 是否是"界面自用的中等尺寸封面"——用于诊断日志，判断放行是否按预期发生。
 ///
-/// 条件：网易云 CDN + jpg + 缩略图长边在 300~1024 之间（512/720 就落在这里）。
+/// 条件：网易云 CDN + 缩略图长边在 300~1024 之间（512/720 就落在这里）。
 fn looks_like_interface_cover(url: &str) -> bool {
     if !url.contains("music.126.net") {
         return false;
@@ -256,7 +256,7 @@ fn looks_like_interface_cover(url: &str) -> bool {
         return false;
     };
     let query = &url[qpos + 1..];
-    if !query.contains("type=jpg") {
+    if query.contains("type=webp") {
         return false;
     }
     matches!(parse_thumbnail_edge(query), Some(e) if (300..=1024).contains(&e))
@@ -305,8 +305,119 @@ unsafe extern "C" fn curl_setopt_hook(curl: *mut c_void, option: i32, value: usi
     real(curl, option, value)
 }
 
+// ==================== 导入表定位：按名字找槽，不依赖版本偏移 ====================
+
+/// PE 结构里几乎没有对齐保证，统一用 unaligned 读。
+unsafe fn rd_u16(p: *const u8) -> u16 {
+    std::ptr::read_unaligned(p as *const u16)
+}
+unsafe fn rd_u32(p: *const u8) -> u32 {
+    std::ptr::read_unaligned(p as *const u32)
+}
+unsafe fn rd_u64(p: *const u8) -> u64 {
+    std::ptr::read_unaligned(p as *const u64)
+}
+
+/// 读以 NUL 结尾的 ASCII（模块名 / 函数名用）。
+unsafe fn rd_ascii(p: *const u8, max: usize) -> String {
+    let mut v = Vec::with_capacity(32);
+    for i in 0..max {
+        let c = *p.add(i);
+        if c == 0 {
+            break;
+        }
+        v.push(c);
+    }
+    String::from_utf8_lossy(&v).into_owned()
+}
+
+/// 在已加载模块的导入表里，按「DLL 名 + 函数名」定位对应 IAT 槽的绝对地址。
+///
+/// 为什么不用写死的 RVA：`cloudmusic.dll` 每次更新，`.text` 长度都会变，导入表整体后移，
+/// 槽位 RVA 随之改变。写死偏移的写法在某次更新后会「安静地写错地方」——hook 落到别的
+/// 数据结构上，日志却照样打印「已 hook」，表现出来就是「装了但没效果」，还顺手污染了
+/// 客户端的只读数据（v1.0.9 在 3.1.44 上就是这样：偏移差了 0xC000）。
+///
+/// 按名字解析是版本无关的：只要该版本的 cloudmusic.dll 还静态导入
+/// `libcurl!curl_easy_setopt`，就能定位到槽位；真没这条导入（换了网络栈）会返回 None，
+/// 由调用方如实记日志，而不是假装成功。
+///
+/// `want_dll` 传空串表示不限定导入库名（有些版本可能换了 libcurl 的 DLL 名）。
+unsafe fn find_iat_slot(module: usize, want_dll: &str, want_fn: &str) -> Option<usize> {
+    let b = module as *const u8;
+    if rd_u16(b) != 0x5a4d {
+        return None; // 'MZ'
+    }
+    let e_lfanew = rd_u32(b.add(0x3c)) as usize;
+    if rd_u32(b.add(e_lfanew)) != 0x0000_4550 {
+        return None; // 'PE\0\0'
+    }
+    let opt = e_lfanew + 24;
+    let pe32p = match rd_u16(b.add(opt)) {
+        0x20b => true, // PE32+
+        0x10b => false,
+        _ => return None,
+    };
+    let size_of_image = rd_u32(b.add(opt + 56)) as usize;
+    let dd = opt + if pe32p { 112 } else { 96 };
+    // 数据目录项 1 = 导入表；每项 8 字节（RVA + Size），取 RVA
+    let imp_rva = rd_u32(b.add(dd + 8)) as usize;
+    if imp_rva == 0 || imp_rva >= size_of_image {
+        return None;
+    }
+
+    for i in 0..256 {
+        let desc = b.add(imp_rva + i * 20);
+        let oft = rd_u32(desc) as usize; // OriginalFirstThunk
+        let name_rva = rd_u32(desc.add(12)) as usize; // Name
+        let first_thunk = rd_u32(desc.add(16)) as usize; // FirstThunk = IAT
+        if name_rva == 0 || first_thunk == 0 {
+            break; // 描述符数组以全 0 结尾
+        }
+        if name_rva >= size_of_image || first_thunk >= size_of_image {
+            break;
+        }
+        let dll = rd_ascii(b.add(name_rva), 64);
+        if !want_dll.is_empty() && !dll.eq_ignore_ascii_case(want_dll) {
+            continue;
+        }
+        let thunk_rva = if oft != 0 { oft } else { first_thunk };
+        for j in 0..8192 {
+            let entry = rd_u64(b.add(thunk_rva + j * 8));
+            if entry == 0 {
+                break;
+            }
+            if entry & 0x8000_0000_0000_0000 != 0 {
+                continue; // 按序号导入，没有名字
+            }
+            // IMAGE_IMPORT_BY_NAME：前 2 字节是 hint，后面才是名字
+            let name = rd_ascii(b.add((entry as usize & 0x7fff_ffff) + 2), 128);
+            if name == want_fn {
+                return Some(module + first_thunk + j * 8);
+            }
+        }
+    }
+    None
+}
+
+/// 槽里的地址是否真的等于 libcurl 的导出（能取到导出时比对一次，用于日志自证）。
+fn verify_slot_target(real: usize) -> Option<String> {
+    unsafe {
+        let lib = GetModuleHandleW(w!("libcurl.dll")).ok()?;
+        let proc = GetProcAddress(lib, PCSTR(b"curl_easy_setopt\0".as_ptr()))?;
+        let addr = proc as *const () as usize;
+        if addr == real {
+            Some(format!("libcurl.dll+0x{:x}", addr - lib.0 as usize))
+        } else {
+            None
+        }
+    }
+}
+
 /// 修改 cloudmusic.dll 的 curl_easy_setopt IAT 槽，重定向到 curl_setopt_hook。
-fn install_curl_hook() {
+///
+/// 返回 true 表示钩子真的装上了；false 表示这次没装（会写清原因，不再假装成功）。
+fn install_curl_hook() -> bool {
     unsafe {
         // 等 cloudmusic.dll 加载（它依赖 msimg32，先加载本 DLL，稍后 cloudmusic.dll 才就位）
         let cm = loop {
@@ -315,21 +426,36 @@ fn install_curl_hook() {
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         };
-        let iat_slot = (cm + CURL_IAT_SLOT_RVA) as *mut usize;
-        let real = *iat_slot;
+        let Some(slot) = find_iat_slot(cm, "libcurl.dll", "curl_easy_setopt")
+            .or_else(|| find_iat_slot(cm, "", "curl_easy_setopt"))
+        else {
+            log("[curl] 未找到 curl_easy_setopt 导入 —— 该版本不走 libcurl，补丁对它无效");
+            return false;
+        };
+        let real = rd_u64(slot as *const u8) as usize;
         if real == 0 {
             log("[curl] IAT 槽为空，跳过 hook");
-            return;
+            return false;
         }
         let _ = REAL_CURL_SETOPT.set(real);
         let hook_addr = curl_setopt_hook as *const () as usize;
         let mut old = PAGE_PROTECTION_FLAGS(0);
-        let _ = VirtualProtect(iat_slot as *const c_void, 8, PAGE_READWRITE, &mut old);
-        *iat_slot = hook_addr;
-        let _ = VirtualProtect(iat_slot as *const c_void, 8, old, &mut old);
-        log(&format!(
-            "[curl] 已 hook curl_easy_setopt: 0x{real:x} -> 0x{hook_addr:x}"
-        ));
+        if VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old).is_err() {
+            log("[curl] VirtualProtect 失败，无法写入 IAT 槽");
+            return false;
+        }
+        *(slot as *mut usize) = hook_addr;
+        let _ = VirtualProtect(slot as *const c_void, 8, old, &mut old);
+        let rva = slot - cm;
+        match verify_slot_target(real) {
+            Some(loc) => log(&format!(
+                "[curl] hook 已安装并校验: 槽 RVA 0x{rva:x}，原函数 {loc} (0x{real:x}) -> hook 0x{hook_addr:x}"
+            )),
+            None => log(&format!(
+                "[curl] hook 已安装（未能校验目标是否为 curl 导出）: 槽 RVA 0x{rva:x}，原函数 0x{real:x} -> hook 0x{hook_addr:x}"
+            )),
+        }
+        true
     }
 }
 
@@ -353,14 +479,15 @@ fn worker() {
     }
     let target = read_config();
     let _ = COVER_SIZE.set(target);
-    install_curl_hook();
+    let hooked = install_curl_hook();
     let mode = if target == 0 {
         "原图".to_string()
     } else {
         format!("{target}x{target}")
     };
     log(&format!(
-        "hijack worker 已启动（构建 {BUILD_TAG}，只改 URL + 补推，封面尺寸 = {mode}）"
+        "hijack worker 已启动（构建 {BUILD_TAG}，改 URL + 补推，封面尺寸 = {mode}，hook {}）",
+        if hooked { "成功" } else { "失败" }
     ));
 
     // 常驻线程：到点就把 SMTC 状态再发布一次（见 schedule_nudge / nudge_smtc）。
@@ -590,8 +717,54 @@ mod tests {
         assert!(rewrite_cover_url(UI_WEBP, 1600).is_none());
     }
 
+    /// 新版本可能不再带 `type=jpg` 参数，只看 thumbnail 也要能命中。
+    #[test]
+    fn url_without_type_param_still_rewritten() {
+        let url = "https://p3.music.126.net/AAA==/1.jpg?imageView&thumbnail=162y162";
+        let r = rewrite_cover_url(url, 1080).expect("应当命中");
+        assert!(r.contains("thumbnail=1080y1080"), "{r}");
+        assert_eq!(
+            rewrite_cover_url(url, 0).as_deref(),
+            Some("https://p3.music.126.net/AAA==/1.jpg")
+        );
+    }
+
     #[test]
     fn other_host_is_passed_through() {
         assert!(rewrite_cover_url("https://example.com/a.jpg?thumbnail=162y162&type=jpg", 0).is_none());
+    }
+
+    /// 自证：导入表解析在本进程里能按「DLL 名 + 函数名」定位到真实 IAT 槽。
+    /// 这条跑通说明定位机制本身可靠——换客户端版本走的是同一条路径，
+    /// 不再依赖任何写死的 RVA。
+    #[test]
+    fn finds_import_slot_in_own_module() {
+        use crate::{find_iat_slot, rd_u64};
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::System::LibraryLoader::{
+            GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        };
+
+        unsafe {
+            let mut h = HMODULE::default();
+            let addr = find_iat_slot as *const () as *const u16;
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(addr),
+                &mut h,
+            )
+            .expect("取本模块句柄失败");
+            let base = h.0 as usize;
+            assert!(base != 0);
+            // 本 crate 必然导入 VirtualProtect：用它验证「按名字找槽」这条路
+            let slot = find_iat_slot(base, "KERNEL32.dll", "VirtualProtect")
+                .or_else(|| find_iat_slot(base, "", "VirtualProtect"))
+                .expect("本模块应当导入 VirtualProtect");
+            assert!(slot >= base, "槽位应当落在模块内");
+            assert!(rd_u64(slot as *const u8) != 0, "槽位内容不应为 0");
+        }
     }
 }
