@@ -54,12 +54,12 @@ const DLL_NAME: &str = "msimg32.dll";
 const TERMS_TEXT: &str = "本工具通过往网易云音乐安装目录放入一个同名 DLL（msimg32.dll）来改写它的封面请求。\
 这属于 DLL 劫持，可能被杀毒软件误报或拦截。\n\n\
 · 只在安装目录新增这一个文件，「一键卸载」即完全还原；不修改、不上传网易云的任何原始文件与数据。\n\
-· 代码开源：github.com/Amiku-C/netease-smtc-inject ，可自行编译核对。\n\
+· 代码开源：github.com/hashirinio-chan/netease-smtc-inject ，可自行编译核对。\n\
 · 风险自负：包括但不限于杀软误报、网易云无法启动、账号异常等。\n\n\
 点「确定」表示已阅读并同意，点「取消」退出。";
 
 /// 点「项目主页」打开的地址（源码、文档、新版都在这里）
-const REPO_URL: &str = "https://github.com/Amiku-C/netease-smtc-inject";
+const REPO_URL: &str = "https://github.com/hashirinio-chan/netease-smtc-inject";
 
 /// 本程序内嵌图标在资源节里的组图标 ID（scripts/embed_resources.py 写入）
 const ICON_RESOURCE_ID: usize = 1;
